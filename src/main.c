@@ -24,7 +24,8 @@
 #define SDR_DISP_BINS 512
 
 typedef struct {
-    int ant_mask;
+    int       ant_mask;
+    sdr_fft_t fft;
 } capture_ctx_t;
 
 static int find_hook(char *out, size_t n)
@@ -45,7 +46,7 @@ static int find_hook(char *out, size_t n)
 
 static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
 {
-    (void)vctx;
+    capture_ctx_t *ctx = (capture_ctx_t *)vctx;
     radio_gain(gain_db);
 
     radio_frame_t *f = NULL;
@@ -67,7 +68,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     }
     if (out_peak) *out_peak = pk;
 
-    sdr_fft_power_dbm(iq, gain_db, out_dbm);
+    sdr_fft_welch_iq8(&ctx->fft, iq, SDR_FFT_N, out_dbm, gain_db, 0);
     radio_done();
     return 0;
 }
@@ -107,7 +108,9 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     reset_trace(peak_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
     reset_trace(ref_dbm,  SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
-    capture_ctx_t cap = { .ant_mask = RADIO_ALL };
+    capture_ctx_t cap;
+    cap.ant_mask = RADIO_ALL;
+    sdr_fft_init(&cap.fft);
 
     while (!*stop) {
         if (ui.peak_reset_req) {
