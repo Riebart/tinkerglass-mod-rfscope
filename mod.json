@@ -26,7 +26,7 @@
     "core.hub": "^1.0.0"
   },
   "default": false,
-  "maturity": "experimental",
+  "maturity": "alpha",
   "capabilities": [
     "restarts the goggles' O4 radio with a receive hook in RAM while open, and restores stock DJI firmware on exit",
     "fullscreen 1920x1080 spectrum and waterfall display on the video plane",
@@ -50,8 +50,7 @@
           "ui"
         ],
         "libs": [
-          "m",
-          "pthread"
+          "m"
         ],
         "cflags": [
           "-O3"
