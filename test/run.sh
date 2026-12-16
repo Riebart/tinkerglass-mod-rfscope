@@ -21,8 +21,9 @@ run_test() {
   "${OUT}/${name}"
 }
 
-run_test lock_test test/lock_test.c src/lock.c
-run_test fft_test  test/fft_test.c  src/fft.c
-run_test hdr_test  test/hdr_test.c  src/hdr.c
+run_test lock_test      test/lock_test.c      src/lock.c
+run_test fft_test       test/fft_test.c       src/fft.c
+run_test hdr_test       test/hdr_test.c       src/hdr.c
+run_test waterfall_test test/waterfall_test.c src/waterfall.c
 
 echo "==> All host compile checks and unit tests passed."
