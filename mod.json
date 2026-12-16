@@ -47,7 +47,8 @@
           "radio"
         ],
         "use": [
-          "ui"
+          "ui",
+          "hub"
         ],
         "libs": [
           "m"

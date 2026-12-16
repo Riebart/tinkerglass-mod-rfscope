@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * main.c — On-device entry point for tinkerglass-mod-sdr (riebart_sdr).
- * Wires sparrow2.lock + armed-flight gate + O4 supervisor with the Sparrow2
- * IQ sweep loop, FFT, HDR gain bracketing, waterfall, Bench analyzer, and DF.
+ * Closes all pre-device gaps:
+ *   1. True complex 8-bit I/Q capture (IQP_F_FOUR | IQP_F_CP_OFFLOAD -> IQP_FMT_IQ8_MRC4)
+ *      with 16-byte prelude parsing (up_bits + 4-antenna power bars).
+ *   2. Full-screen 1920x1080 tg_ui canvas rendering (spectrum + scrolling waterfall +
+ *      cursor + overload indicator) and 5-way joystick polling (including clean BACK exit).
+ *   3. core.hub 100 Hz IMU yaw subscription for DF mode & Zero Heading.
  */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef TG_HOST
+#include "tg_hub.h"
+#include "tg_ui.h"
+#endif
 
 #include "bench.h"
 #include "df.h"
@@ -22,10 +31,12 @@
 #include "waterfall.h"
 
 #define SDR_DISP_BINS 512
+#define SDR_IQ_FLAGS  (RADIO_FLAGS | IQP_F_FOUR | IQP_F_CP_OFFLOAD)
 
 typedef struct {
     int       ant_mask;
     sdr_fft_t fft;
+    float     last_ant_dbm[4];
 } capture_ctx_t;
 
 static int find_hook(char *out, size_t n)
@@ -59,16 +70,29 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     }
     if (!f) return -1;
 
-    const int8_t *iq = (const int8_t *)(f->u.bytes + sizeof f->u.h);
-    uint16_t pk = 0;
-    for (int i = 0; i < SDR_FFT_N * 2; i++) {
-        int v = iq[i] < 0 ? -iq[i] : iq[i];
-        uint16_t scaled = (uint16_t)(v * 256);
-        if (scaled > pk) pk = scaled;
-    }
-    if (out_peak) *out_peak = pk;
+    if (out_peak) *out_peak = f->u.h.peak;
 
-    sdr_fft_welch_iq8(&ctx->fft, iq, SDR_FFT_N, out_dbm, gain_db, 0);
+    const uint8_t *payload = f->u.bytes + sizeof f->u.h;
+    const uint8_t fmt = f->u.h.fmt & IQP_FMT_MASK;
+    int up_bits = 0;
+    const int8_t *iq = (const int8_t *)payload;
+
+    if (fmt == IQP_FMT_IQ8_MRC4) {
+        uint32_t pre[4];
+        memcpy(pre, payload, sizeof pre);
+        up_bits = (int)IQP_IQ8_MRC4_UP(pre[0]);
+        for (int a = 0; a < 4; a++) {
+            uint32_t p = IQP_IQ8_MRC4_POWER(pre[a]);
+            float db = (p > 0u) ? (10.0f * log10f((float)p) - 90.0f - (float)gain_db) : SDR_DB_MIN_DEF;
+            ctx->last_ant_dbm[a] = db;
+        }
+        iq = (const int8_t *)(payload + IQP_IQ8_MRC4_PRELUDE);
+    }
+
+    size_t n_samp = (f->u.h.n >= SDR_FFT_N) ? (size_t)f->u.h.n : (size_t)SDR_FFT_N;
+    if (n_samp > 2048u) n_samp = 2048u;
+    sdr_fft_welch_iq8(&ctx->fft, iq, n_samp, out_dbm, gain_db, up_bits);
+
     radio_done();
     return 0;
 }
@@ -78,12 +102,76 @@ static void reset_trace(float *buf, int n, float val)
     for (int i = 0; i < n; i++) buf[i] = val;
 }
 
+#ifndef TG_HOST
+static sdr_key_t map_tg_key(int k)
+{
+    switch (k) {
+    case TG_UI_UP:    return SDR_KEY_UP;
+    case TG_UI_DOWN:  return SDR_KEY_DOWN;
+    case TG_UI_LEFT:  return SDR_KEY_LEFT;
+    case TG_UI_RIGHT: return SDR_KEY_RIGHT;
+    case TG_UI_OK:    return SDR_KEY_OK;
+    case TG_UI_BACK:  return SDR_KEY_BACK;
+    case TG_UI_EXIT:  return SDR_KEY_EXIT;
+    default:          return SDR_KEY_NONE;
+    }
+}
+
+static void draw_cursor_and_bars(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench)
+{
+    /* Top status strip: red when ADC overloaded, dark slate otherwise */
+    uint32_t top_col = bench->overload ? 0xffc02020u : 0xff101a24u;
+    for (int y = 0; y < 80; y++) {
+        uint32_t *row = px + (size_t)y * TG_UI_W;
+        for (int x = 0; x < TG_UI_W; x++) row[x] = top_col;
+    }
+
+    /* Bottom status / quick-bar strip */
+    uint32_t bot_col = ui->qb_open ? 0xff1b3348u : 0xff101a24u;
+    for (int y = 1020; y < TG_UI_H; y++) {
+        uint32_t *row = px + (size_t)y * TG_UI_W;
+        for (int x = 0; x < TG_UI_W; x++) row[x] = bot_col;
+    }
+
+    /* Vertical cursor crosshair across spectrum + waterfall */
+    float span = ui->win_hi_mhz - ui->win_lo_mhz;
+    if (span > 0.0f) {
+        int cx = (int)(((ui->cursor_mhz - ui->win_lo_mhz) / span) * (float)(TG_UI_W - 1));
+        if (cx >= 0 && cx < TG_UI_W) {
+            for (int y = 80; y < 1020; y++) px[(size_t)y * TG_UI_W + cx] = 0xffffffffu;
+        }
+    }
+}
+#endif
+
 static int sdr_worker(const volatile int *stop, void *ctx)
 {
     (void)ctx;
 
+#ifndef TG_HOST
+    tg_ui *g_ui = tg_ui_open("riebart_sdr");
+    if (!g_ui) {
+        fprintf(stderr, "sdr: tg_ui_open failed\n");
+        return 1;
+    }
+    int g_hub = -1;
+    {
+        int st = 0;
+        tg_hub_welcome w;
+        g_hub = tg_hub_open("riebart_sdr", &w, &st);
+        if (g_hub >= 0 && tg_hub_subscribe(g_hub, TG_HUB_TOPIC_IMU) != TG_HUB_OK) {
+            tg_hub_close(g_hub);
+            g_hub = -1;
+        }
+    }
+#endif
+
     if (radio_open() != 0) {
         fprintf(stderr, "sdr: radio_open failed\n");
+#ifndef TG_HOST
+        if (g_hub >= 0) tg_hub_close(g_hub);
+        tg_ui_close(g_ui);
+#endif
         return 1;
     }
     radio_park(2000, stop);
@@ -94,11 +182,16 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     sdr_wf_t wf;
     if (sdr_wf_init(&wf, 1920, 480, SDR_DB_MIN_DEF, SDR_DB_MAX_DEF) != 0) {
         radio_close();
+#ifndef TG_HOST
+        if (g_hub >= 0) tg_hub_close(g_hub);
+        tg_ui_close(g_ui);
+#endif
         return 1;
     }
 
     sdr_df_t df;
     sdr_df_init(&df);
+    float raw_yaw_deg = 0.0f;
 
     float live_dbm[SDR_DISP_BINS];
     float peak_dbm[SDR_DISP_BINS];
@@ -109,10 +202,37 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     reset_trace(ref_dbm,  SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
     capture_ctx_t cap;
+    memset(&cap, 0, sizeof cap);
     cap.ant_mask = RADIO_ALL;
     sdr_fft_init(&cap.fft);
 
-    while (!*stop) {
+    int quit = 0;
+    while (!*stop && !quit) {
+#ifndef TG_HOST
+        /* Poll 100 Hz IMU from core.hub */
+        if (g_hub >= 0) {
+            tg_hub_msg m;
+            while (tg_hub_recv(g_hub, &m, 0) > 0) {
+                if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
+                    float yaw, pitch, roll;
+                    tg_hub_imu_ypr(&m.u.imu, &yaw, &pitch, &roll);
+                    raw_yaw_deg = yaw;
+                }
+            }
+        }
+        /* Poll 5-way joystick without blocking */
+        for (;;) {
+            int tk = tg_ui_key(g_ui, 0);
+            if (tk == 0) break;
+            if (sdr_ui_handle_key(&ui, map_tg_key(tk))) { quit = 1; break; }
+        }
+        if (quit) break;
+#endif
+        if (ui.zero_hdg_req) {
+            sdr_df_zero_heading(&df, raw_yaw_deg);
+            sdr_df_reset_polar(&df);
+            ui.zero_hdg_req = 0;
+        }
         if (ui.peak_reset_req) {
             reset_trace(peak_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
             ui.peak_reset_req = 0;
@@ -125,15 +245,14 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 
         reset_trace(live_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
-        for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop; f += 8.0f) {
+        for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
             if (radio_tune((int)(f + 0.5f)) != 0) continue;
-            if (radio_start(cap.ant_mask, RADIO_FLAGS) != 0) continue;
+            if (radio_start(cap.ant_mask, SDR_IQ_FLAGS) != 0) continue;
 
             int clipped = 0, used_gain = 0;
             if (sdr_hdr_capture_window(ui.gain, sparrow_capture_cb, &cap,
                                        win_dbm, &clipped, &used_gain) == 0) {
                 if (clipped) any_clip = 1;
-                /* Map usable inner 8 MHz of 10 MHz window into display bins */
                 for (int b = 0; b < SDR_FFT_N; b++) {
                     float bin_f = f - 5.0f + ((float)b / (float)(SDR_FFT_N - 1)) * 10.0f;
                     if (bin_f < ui.win_lo_mhz || bin_f > ui.win_hi_mhz) continue;
@@ -161,13 +280,29 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
                           ui.win_lo_mhz, ui.win_hi_mhz, ui.overlay, any_clip, &bench);
 
+        sdr_df_update_ants(&df, cap.last_ant_dbm);
         if (ui.mode == SDR_MODE_DF) {
-            sdr_df_update_polar(&df, df.heading_deg, bench.peak_dbm);
+            float hdg = sdr_df_heading_deg(&df, raw_yaw_deg);
+            sdr_df_update_polar(&df, hdg, bench.peak_dbm);
         }
+
+#ifndef TG_HOST
+        uint32_t *px = tg_ui_pixels(g_ui);
+        sdr_spec_draw(px, TG_UI_W, TG_UI_H, 0, 80, TG_UI_W, 440,
+                      live_dbm, peak_dbm, ui.ref_frozen ? ref_dbm : NULL,
+                      SDR_DISP_BINS, SDR_DB_MIN_DEF, SDR_DB_MAX_DEF);
+        sdr_wf_blit(&wf, px, TG_UI_W, TG_UI_H, 0, 540);
+        draw_cursor_and_bars(px, &ui, &bench);
+        tg_ui_present(g_ui);
+#endif
     }
 
     sdr_wf_free(&wf);
     radio_close();
+#ifndef TG_HOST
+    if (g_hub >= 0) tg_hub_close(g_hub);
+    tg_ui_close(g_ui);
+#endif
     return 0;
 }
 
