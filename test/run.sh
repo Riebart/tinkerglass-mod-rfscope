@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CC="${CC:-cc}"
+CFLAGS="-DTG_HOST -O1 -Wall -Wextra -Werror -std=gnu11 -Isrc -Iradio"
+OUT="${TMPDIR:-/tmp}/sdr-host-tests"
+mkdir -p "${OUT}"
+
+run_test() {
+  local name="$1"
+  shift
+  echo "==> Building ${name}"
+  ${CC} ${CFLAGS} "$@" -o "${OUT}/${name}" -lm -lpthread
+  echo "==> Running ${name}"
+  "${OUT}/${name}"
+}
+
+run_test lock_test test/lock_test.c src/lock.c
+
+echo "==> All host tests passed."
