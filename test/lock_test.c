@@ -73,7 +73,8 @@ int main(void)
 
     char cmd[320];
     snprintf(cmd, sizeof cmd, "rm -rf %s", root);
-    (void)system(cmd);
+    int rm_rc = system(cmd);
+    (void)rm_rc;
     if (g_fails) printf("%d failure(s)\n", g_fails);
     return g_fails != 0;
 }

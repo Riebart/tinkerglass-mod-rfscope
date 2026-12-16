@@ -98,7 +98,10 @@ int sdr_lock_acquire(sdr_lock_t *l, const char *owner)
         char meta[128];
         int n = snprintf(meta, sizeof meta, "owner=%s\npid=%ld\n",
                          (owner && *owner) ? owner : "sdr", (long)getpid());
-        if (n > 0) (void)write(fd, meta, (size_t)n);
+        if (n > 0) {
+            ssize_t wr = write(fd, meta, (size_t)n);
+            (void)wr;
+        }
     }
     l->fd = fd;
     return SDR_LOCK_OK;
