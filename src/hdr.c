@@ -11,8 +11,8 @@ void sdr_hdr_stitch(const float hi_dbm[SDR_FFT_N],
                     int *out_clipped)
 {
     if (!hi_dbm || !lo_dbm || !out_dbm) return;
+    (void)hi_peak;
 
-    const int hi_clip = hi_peak > SDR_CLIP_PEAK;
     const int lo_clip = lo_peak > SDR_CLIP_PEAK;
     if (out_clipped) *out_clipped = lo_clip ? 1 : 0;
 
@@ -25,8 +25,8 @@ void sdr_hdr_stitch(const float hi_dbm[SDR_FFT_N],
             /* Strong signal: Low-gain is authoritative (High-gain is near/past saturation). */
             out_dbm[i] = lo;
         } else if (lo <= SDR_HDR_BLEND_LO_DBM) {
-            /* Weak signal: High-gain gives the lowest noise floor. */
-            out_dbm[i] = (hi_clip && lo > hi) ? lo : hi;
+            /* Weak signal below Low-gain's reliable floor: High-gain is authoritative. */
+            out_dbm[i] = hi;
         } else {
             /* Smooth linear blend across [BLEND_LO, BLEND_HI] to prevent seam steps. */
             float alpha = (lo - SDR_HDR_BLEND_LO_DBM) / span;
