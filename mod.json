@@ -6,7 +6,17 @@
   "version": "0.1.0",
   "summary": "5.8 GHz FFT spectrum analyzer, waterfall, bench alignment, and IMU direction finder.",
   "description": "Standalone 5.8 GHz RF diagnostic tool for DJI Goggles 3 using the Sparrow2 radio's complex I/Q stream. Features a full-screen FFT spectrum and scrolling waterfall, Low/High/Auto/HDR bracketed gain modes, bench VTX and antenna reference comparison, and IMU-assisted 360-degree direction finding.",
+  "authors": [
+    {
+      "name": "riebart",
+      "github": "https://github.com/riebart"
+    }
+  ],
   "license": "AGPL-3.0-or-later",
+  "links": {
+    "source": "https://github.com/riebart/tinkerglass-mod-sdr",
+    "issues": "https://github.com/riebart/tinkerglass-mod-sdr/issues"
+  },
   "platforms": {
     "zv902": "1.0.1600"
   },
