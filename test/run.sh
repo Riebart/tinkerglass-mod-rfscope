@@ -27,5 +27,6 @@ run_test hdr_test       test/hdr_test.c       src/hdr.c
 run_test waterfall_test test/waterfall_test.c src/waterfall.c
 run_test ui_state_test  test/ui_state_test.c  src/ui_state.c
 run_test bench_test     test/bench_test.c     src/bench.c
+run_test df_test        test/df_test.c        src/df.c
 
 echo "==> All host compile checks and unit tests passed."
