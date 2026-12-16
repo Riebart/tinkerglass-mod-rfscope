@@ -23,5 +23,6 @@ run_test() {
 
 run_test lock_test test/lock_test.c src/lock.c
 run_test fft_test  test/fft_test.c  src/fft.c
+run_test hdr_test  test/hdr_test.c  src/hdr.c
 
 echo "==> All host compile checks and unit tests passed."
