@@ -6,6 +6,12 @@ CFLAGS="-DTG_HOST -O1 -Wall -Wextra -Werror -std=gnu11 -Isrc -Iradio"
 OUT="${TMPDIR:-/tmp}/sdr-host-tests"
 mkdir -p "${OUT}"
 
+echo "==> Syntax-checking src/*.c"
+for f in src/*.c; do
+  echo "    cc -fsyntax-only ${f}"
+  ${CC} ${CFLAGS} -fsyntax-only "${f}"
+done
+
 run_test() {
   local name="$1"
   shift
@@ -17,4 +23,4 @@ run_test() {
 
 run_test lock_test test/lock_test.c src/lock.c
 
-echo "==> All host tests passed."
+echo "==> All host compile checks and unit tests passed."
