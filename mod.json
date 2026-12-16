@@ -1,7 +1,7 @@
 {
   "schema": 3,
   "sdk": "^1.0.0",
-  "id": "sdr",
+  "id": "riebart_sdr",
   "name": "5.8 GHz SDR Analyzer",
   "version": "0.1.0",
   "summary": "5.8 GHz FFT spectrum analyzer, waterfall, bench alignment, and IMU direction finder.",

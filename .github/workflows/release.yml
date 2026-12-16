@@ -1,0 +1,14 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@ccec4240c4ed8de1e9cacb2e0c345efc7df94d3e
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
