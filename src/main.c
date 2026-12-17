@@ -5,10 +5,11 @@
  *   - Streams RADIO_ALL with IQP_F_FOUR (IQP_FMT_IQ8X4) and deinterleaves Ant 0..3 in software
  *     while computing live 4-antenna RMS power for DF mode.
  *   - Maps FFT bins using exact SDR_SAMPLE_RATE_HZ (15.36 MHz) within the clean +/-4.2 MHz passband.
- *   - Presents progressive spectrum updates + a scan progress bar during full-band sweeps.
- *   - Polls tg_ui_key(g_ui, 1) on every 8 MHz step for instant joystick & BACK responsiveness.
+ *   - Runs a dedicated pthread key-pump calling tg_ui_key(g_ui, 50) so joystick/OK/BACK events are
+ *     never missed during blocking USB tune/stop calls, with immediate HUD redraw on input.
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,6 +159,60 @@ static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
 }
 
 #ifndef TG_HOST
+typedef struct {
+    tg_ui          *g_ui;
+    int             stop;
+    pthread_mutex_t mu;
+    int             q[32];
+    unsigned        wr, rd;
+    int             last_key;
+} key_pump_t;
+
+static void *key_pump_thread(void *arg)
+{
+    key_pump_t *kp = (key_pump_t *)arg;
+    while (!__atomic_load_n(&kp->stop, __ATOMIC_ACQUIRE)) {
+        int tk = tg_ui_key(kp->g_ui, 50);
+        if (tk <= 0) continue;
+        pthread_mutex_lock(&kp->mu);
+        kp->last_key = tk;
+        if (kp->wr - kp->rd < 32u) kp->q[kp->wr++ & 31u] = tk;
+        pthread_mutex_unlock(&kp->mu);
+    }
+    return NULL;
+}
+
+static sdr_key_t map_tg_key(int k)
+{
+    switch (k) {
+    case TG_UI_UP:    return SDR_KEY_UP;
+    case TG_UI_DOWN:  return SDR_KEY_DOWN;
+    case TG_UI_LEFT:  return SDR_KEY_LEFT;
+    case TG_UI_RIGHT: return SDR_KEY_RIGHT;
+    case TG_UI_OK:    return SDR_KEY_OK;
+    case TG_UI_BACK:  return SDR_KEY_BACK;
+    case TG_UI_EXIT:  return SDR_KEY_EXIT;
+    default:          return SDR_KEY_NONE;
+    }
+}
+
+static int drain_keys(key_pump_t *kp, sdr_ui_state_t *ui, capture_ctx_t *cap, int *got_any)
+{
+    int quit = 0;
+    if (got_any) *got_any = 0;
+    for (;;) {
+        int tk = 0;
+        pthread_mutex_lock(&kp->mu);
+        if (kp->rd != kp->wr) tk = kp->q[kp->rd++ & 31u];
+        cap->last_key = kp->last_key;
+        pthread_mutex_unlock(&kp->mu);
+        if (tk == 0) break;
+        if (got_any) *got_any = 1;
+        if (sdr_ui_handle_key(ui, map_tg_key(tk))) { quit = 1; break; }
+    }
+    return quit;
+}
+
 static void draw_char(uint32_t *px, int x0, int y0, char c, int scale, uint32_t col)
 {
     static const uint8_t G[44][7] = {
@@ -284,30 +339,6 @@ static void draw_df_panel(uint32_t *px, const sdr_df_t *df)
     draw_text(px, 1480, 955, info, 2, 0xffd0e8ffu);
 }
 
-static sdr_key_t map_tg_key(int k)
-{
-    switch (k) {
-    case TG_UI_UP:    return SDR_KEY_UP;
-    case TG_UI_DOWN:  return SDR_KEY_DOWN;
-    case TG_UI_LEFT:  return SDR_KEY_LEFT;
-    case TG_UI_RIGHT: return SDR_KEY_RIGHT;
-    case TG_UI_OK:    return SDR_KEY_OK;
-    case TG_UI_BACK:  return SDR_KEY_BACK;
-    case TG_UI_EXIT:  return SDR_KEY_EXIT;
-    default:          return SDR_KEY_NONE;
-    }
-}
-
-static int poll_keys(tg_ui *g_ui, sdr_ui_state_t *ui, capture_ctx_t *cap)
-{
-    for (;;) {
-        int tk = tg_ui_key(g_ui, 1);
-        if (tk <= 0) return 0;
-        cap->last_key = tk;
-        if (sdr_ui_handle_key(ui, map_tg_key(tk))) return 1;
-    }
-}
-
 static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench,
                      const capture_ctx_t *cap, const sdr_df_t *df, float sweep_frac)
 {
@@ -317,7 +348,6 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
     uint32_t top_col = bench->overload ? 0xffc02020u : 0xff101a24u;
     fill_rect(px, 0, 0, TG_UI_W, 80, top_col);
 
-    /* Scan progress bar along bottom edge of top HUD */
     if (sweep_frac > 0.0f && sweep_frac < 1.0f) {
         int pw = (int)(sweep_frac * (float)TG_UI_W);
         fill_rect(px, 0, 74, pw, 6, 0xff34f5a4u);
@@ -365,6 +395,13 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         fprintf(stderr, "sdr: tg_ui_open failed\n");
         return 1;
     }
+    key_pump_t kp;
+    memset(&kp, 0, sizeof kp);
+    kp.g_ui = g_ui;
+    pthread_mutex_init(&kp.mu, NULL);
+    pthread_t key_th;
+    int key_th_ok = (pthread_create(&key_th, NULL, key_pump_thread, &kp) == 0);
+
     int g_hub = -1;
     {
         int st = 0;
@@ -383,6 +420,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         fprintf(stderr, "sdr: radio_open failed\n");
 #ifndef TG_HOST
         if (g_hub >= 0) tg_hub_close(g_hub);
+        if (key_th_ok) { __atomic_store_n(&kp.stop, 1, __ATOMIC_RELEASE); pthread_join(key_th, NULL); }
+        pthread_mutex_destroy(&kp.mu);
         tg_ui_close(g_ui);
 #endif
         return 1;
@@ -396,6 +435,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         radio_close();
 #ifndef TG_HOST
         if (g_hub >= 0) tg_hub_close(g_hub);
+        if (key_th_ok) { __atomic_store_n(&kp.stop, 1, __ATOMIC_RELEASE); pthread_join(key_th, NULL); }
+        pthread_mutex_destroy(&kp.mu);
         tg_ui_close(g_ui);
 #endif
         return 1;
@@ -433,7 +474,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 }
             }
         }
-        if (poll_keys(g_ui, &ui, &cap)) { quit = 1; break; }
+        if (drain_keys(&kp, &ui, &cap, NULL)) { quit = 1; break; }
 #endif
         if (ui.zero_hdg_req) {
             sdr_df_zero_heading(&df, raw_yaw_deg);
@@ -478,7 +519,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 #endif
             for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
 #ifndef TG_HOST
-                if (poll_keys(g_ui, &ui, &cap)) { quit = 1; break; }
+                int got_key = 0;
+                if (drain_keys(&kp, &ui, &cap, &got_key)) { quit = 1; break; }
                 if (ui.span != start_span) break;
 #endif
                 if (radio_tune((int)(f + 0.5f)) != 0) continue;
@@ -494,8 +536,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 radio_stop();
 
 #ifndef TG_HOST
-                /* Progressive spectrum + scan progress bar update every 4 steps */
-                if ((++step_i & 3) == 0) {
+                if (got_key || ((++step_i & 3) == 0)) {
                     float frac = (f - ui.win_lo_mhz) / span_mhz;
                     sdr_bench_result_t pb;
                     sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
@@ -550,6 +591,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     radio_close();
 #ifndef TG_HOST
     if (g_hub >= 0) tg_hub_close(g_hub);
+    if (key_th_ok) { __atomic_store_n(&kp.stop, 1, __ATOMIC_RELEASE); pthread_join(key_th, NULL); }
+    pthread_mutex_destroy(&kp.mu);
     tg_ui_close(g_ui);
 #endif
     return 0;
