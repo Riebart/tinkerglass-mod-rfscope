@@ -35,7 +35,8 @@ typedef struct {
 } sim_rf_t;
 
 /* Synthesizes an exact IQP_FMT_IQ8X4 payload (4 interleaved antennas, 8 bytes/sample)
- * and runs the same deinterleave + 4-antenna power + Welch FFT path as main.c. */
+ * with a +/-5.5 MHz Sparrow2 IF anti-aliasing filter, then runs the same deinterleave +
+ * 4-antenna power + Welch FFT path as main.c. */
 static int sim_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
 {
     sim_rf_t *s = (sim_rf_t *)vctx;
@@ -44,6 +45,7 @@ static int sim_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uin
 
     const float fs_mhz = (float)SDR_SAMPLE_RATE_HZ / 1e6f;
     const float df_mhz = s->tone_mhz - s->center_mhz;
+    const int in_band  = fabsf(df_mhz) <= 5.5f;
     const float gain_lin = powf(10.0f, (float)gain_db / 20.0f);
 
     uint16_t pk = 0;
@@ -51,7 +53,7 @@ static int sim_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uin
         double ph = 2.0 * M_PI * (double)df_mhz * (double)i / (double)fs_mhz;
         double ci = cos(ph), sq = sin(ph);
         for (int a = 0; a < 4; a++) {
-            float amp = s->ant_amp[a] * gain_lin;
+            float amp = in_band ? (s->ant_amp[a] * gain_lin) : 0.0f;
             if (amp > 127.0f) amp = 127.0f;
             int ii = (int)llround(amp * ci);
             int qq = (int)llround(amp * sq);
@@ -126,12 +128,16 @@ int main(void)
     }
 
     int steps = 0;
+    float df_ant_dbm[4] = { SDR_DB_MIN_DEF, SDR_DB_MIN_DEF, SDR_DB_MIN_DEF, SDR_DB_MIN_DEF };
     for (float f = win_lo + 4.0f; f <= win_hi - 3.9f; f += 8.0f) {
         sim.center_mhz = f;
         int clipped = 0, used_gain = 0;
         assert(sdr_hdr_capture_window(SDR_GAIN_AUTO, sim_capture_cb, &sim,
                                       win_dbm, &clipped, &used_gain) == 0);
         map_window_to_disp(f, win_dbm, win_lo, win_hi, span, live_dbm);
+        if (fabsf(sim.tone_mhz - f) <= 4.2f) {
+            memcpy(df_ant_dbm, sim.last_ant_dbm, sizeof df_ant_dbm);
+        }
         steps++;
     }
     assert(steps >= 18);
@@ -145,10 +151,10 @@ int main(void)
     assert(bench.peak_dbm > -60.0f);
     assert(strcmp(bench.ch_name, "R4") == 0);
 
-    /* 2. DF must identify Antenna 2 as strongest. */
+    /* 2. DF must identify Antenna 2 as strongest when tuned to R4. */
     sdr_df_t df;
     sdr_df_init(&df);
-    sdr_df_update_ants(&df, sim.last_ant_dbm);
+    sdr_df_update_ants(&df, df_ant_dbm);
     assert(df.strongest_ant == 2);
 
     /* 3. Render spectrum + waterfall into a 1920x1080 framebuffer and verify non-background pixels at R4. */
