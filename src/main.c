@@ -240,10 +240,8 @@ static void draw_channel_overlay(uint32_t *px, const sdr_ui_state_t *ui)
 
 static void draw_df_panel(uint32_t *px, const sdr_df_t *df)
 {
-    /* Right-hand DF overlay panel: 4-antenna bars + 360-deg polar RSSI rose */
     fill_rect(px, 1460, 540, 440, 460, 0xff0d151du);
 
-    /* 4-antenna power bars */
     for (int a = 0; a < 4; a++) {
         float norm = (df->ant_dbm[a] - SDR_DB_MIN_DEF) / (SDR_DB_MAX_DEF - SDR_DB_MIN_DEF);
         if (norm < 0.0f) norm = 0.0f;
@@ -256,7 +254,6 @@ static void draw_df_panel(uint32_t *px, const sdr_df_t *df)
         draw_text(px, bx + 4, 710, lbl, 2, 0xffffffffu);
     }
 
-    /* 360-degree polar RSSI rose */
     const int cx = 1775, cy = 770, rmax = 110;
     for (int i = 0; i < SDR_DF_BINS; i++) {
         if (!df->polar_seen[i]) continue;
@@ -271,7 +268,6 @@ static void draw_df_panel(uint32_t *px, const sdr_df_t *df)
             if (x >= 0 && x < TG_UI_W && y >= 0 && y < TG_UI_H) px[(size_t)y * TG_UI_W + x] = 0xffffb020u;
         }
     }
-    /* Current heading needle */
     float hang = (df->heading_deg - 90.0f) * (float)(M_PI / 180.0);
     for (int k = 0; k <= rmax; k++) {
         int x = cx + (int)(cosf(hang) * (float)k);
@@ -437,7 +433,6 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             ui.peak_reset_req = 0;
         }
 
-        /* Always stream RADIO_ALL (0x0f) with IQP_F_FOUR and select antenna in software. */
         cap.ant_idx = (ui.ant_mode >= 1 && ui.ant_mode <= 4) ? (ui.ant_mode - 1) : 0;
         int any_clip = 0;
         float span_mhz = ui.win_hi_mhz - ui.win_lo_mhz;
@@ -465,7 +460,9 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             }
         } else {
             if (streaming_live) { radio_stop(); streaming_live = 0; }
+#ifndef TG_HOST
             sdr_span_t start_span = ui.span;
+#endif
             for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
 #ifndef TG_HOST
                 if (poll_keys(g_ui, &ui)) { quit = 1; break; }
