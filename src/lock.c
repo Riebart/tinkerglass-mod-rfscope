@@ -98,7 +98,7 @@ int sdr_lock_acquire(sdr_lock_t *l, const char *owner)
         char meta[128];
         int n = snprintf(meta, sizeof meta, "owner=%s\npid=%ld\n",
                          (owner && *owner) ? owner : "sdr", (long)getpid());
-        if (n > 0) {
+        if (n > 0 && (size_t)n < sizeof meta) {
             ssize_t wr = write(fd, meta, (size_t)n);
             (void)wr;
         }
@@ -130,57 +130,59 @@ int sdr_supervisor_run(const char *hook_path,
     struct sigaction sa, old_term, old_int;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sup_sig;
-    sigaction(SIGTERM, &sa, &old_term);
-    sigaction(SIGINT, &sa, &old_int);
+    sigemptyset(&sa.sa_mask);
+    rc = SDR_LOCK_ERR;
+    if (sigaction(SIGTERM, &sa, &old_term) != 0) goto unlock;
+    if (sigaction(SIGINT, &sa, &old_int) != 0) goto restore_term;
+    if (g_sup_stop) goto restore_int;
 
-    volatile int stop_flag = 0;
-    if (ops->load(hook_path, &stop_flag) < 0) {
-        ops->stock(1);
-        sigaction(SIGTERM, &old_term, NULL);
-        sigaction(SIGINT, &old_int, NULL);
-        sdr_lock_release(&lock);
-        return SDR_LOCK_ERR;
-    }
+    if (ops->load(hook_path, &g_sup_stop) < 0) goto restore_stock;
+    if (g_sup_stop) goto restore_stock;
     if (ops->gfsk_quiet) (void)ops->gfsk_quiet();
+    if (g_sup_stop) goto restore_gfsk;
 
+    pid_t parent = getpid();
     pid_t pid = fork();
-    if (pid < 0) {
-        if (ops->gfsk_back) ops->gfsk_back();
-        ops->stock(1);
-        sigaction(SIGTERM, &old_term, NULL);
-        sigaction(SIGINT, &old_int, NULL);
-        sdr_lock_release(&lock);
-        return SDR_LOCK_ERR;
-    }
-
+    if (pid < 0) goto restore_gfsk;
     if (pid == 0) {
-        /* Child: exit if supervisor dies unexpectedly. */
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
-        volatile int child_stop = 0;
-        int wrc = worker(&child_stop, ctx);
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent || g_sup_stop)
+            _exit(1);
+        int wrc = worker(&g_sup_stop, ctx);
         _exit(wrc == 0 ? 0 : 1);
     }
 
-    /* Supervisor: wait for child, forwarding SIGTERM/SIGINT if requested. */
-    int status = 0;
+    int status;
+    int forwarded = 0;
     for (;;) {
-        pid_t w = waitpid(pid, &status, 0);
-        if (w == pid) break;
-        if (w < 0 && errno == EINTR) {
-            if (g_sup_stop) kill(pid, SIGTERM);
-            continue;
+        if (g_sup_stop && !forwarded) {
+            (void)kill(pid, SIGTERM);
+            forwarded = 1;
         }
-        break;
+        /* A bounded sleep closes the check-to-wait race without relying on EINTR. */
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) rc = SDR_LOCK_OK;
+            break;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        usleep(10000);
     }
 
-    /* Unconditionally restore stock O4 radio and GFSK before releasing mutex. */
+restore_gfsk:
     if (ops->gfsk_back) ops->gfsk_back();
-    ops->stock(1);
-
-    sigaction(SIGTERM, &old_term, NULL);
+restore_stock:
+    if (ops->stock(1) != 0) {
+        fprintf(stderr, "sdr: stock radio restoration failed\n");
+        rc = SDR_LOCK_ERR;
+    }
+restore_int:
     sigaction(SIGINT, &old_int, NULL);
+restore_term:
+    sigaction(SIGTERM, &old_term, NULL);
+unlock:
     sdr_lock_release(&lock);
-
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
-    return SDR_LOCK_ERR;
+    return rc;
 }
