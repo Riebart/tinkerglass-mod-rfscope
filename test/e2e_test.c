@@ -7,7 +7,6 @@
 #include "df.h"
 #include "fft.h"
 #include "hdr.h"
-#include "iq_proto.h"
 #include "waterfall.h"
 
 #include <assert.h>
