@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * main.c — On-device entry point for tinkerglass-mod-sdr (riebart_sdr).
- * Fixes from first Goggles 3 test:
- *   1. Polls tg_ui_key() inside every frequency step so joystick and BACK respond immediately.
- *   2. Drops strict f->gain == gain_db rejection (matches mod-analog scan.c) and uses
- *      IQP_F_FOUR (IQP_FMT_IQ8X4, AP-only) with fallback handling for IQ8_MRC4 and PHASE8.
- *   3. Renders crisp 5x7 bitmap HUD text (Mode, Span, Gain, Peak MHz/dBm, Channel, Frame count,
- *      Cursor MHz, and Quick-Bar items) directly onto tg_ui_pixels().
+ *   - Streams RADIO_ALL with IQP_F_FOUR (IQP_FMT_IQ8X4) and deinterleaves Ant 0..3 in software
+ *     while computing live 4-antenna RMS power for DF mode.
+ *   - Polls tg_ui_key() on every 8 MHz step for instant joystick & BACK responsiveness.
+ *   - Renders spectrum, scrolling waterfall, channel overlay ticks/labels (Analog/O4/Wi-Fi),
+ *     5x7 HUD text, and DF 4-antenna bars + 360-degree polar RSSI rose directly to tg_ui_pixels().
  */
 #include <math.h>
 #include <stdio.h>
@@ -30,13 +29,17 @@
 #include "ui_state.h"
 #include "waterfall.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define SDR_DISP_BINS     512
 #define SDR_IQ_FLAGS      (RADIO_FLAGS | IQP_F_FOUR)
 #define SDR_SETTLE_FRAMES 2
 #define SDR_FRAME_TMO_MS  120
 
 typedef struct {
-    int       ant_mask;
+    int       ant_idx; /* 0..3 selected antenna for IQ8X4 deinterleave */
     sdr_fft_t fft;
     float     last_ant_dbm[4];
     uint32_t  frames_ok;
@@ -86,19 +89,26 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     ctx->last_fmt = fmt;
 
     if (fmt == IQP_FMT_IQ8X4) {
-        /* 8 bytes per sample: [I0 Q0 I1 Q1 I2 Q2 I3 Q3]. Deinterleave selected ant (default 0). */
         static int8_t iq_buf[SDR_FFT_N * 2 * 4];
         size_t n_samp = f->u.h.n;
         if (n_samp > SDR_FFT_N * 4u) n_samp = SDR_FFT_N * 4u;
         if (n_samp < SDR_FFT_N) n_samp = SDR_FFT_N;
-        int ant = 0;
-        if (ctx->ant_mask == 2) ant = 1;
-        else if (ctx->ant_mask == 4) ant = 2;
-        else if (ctx->ant_mask == 8) ant = 3;
+        int ant = ctx->ant_idx & 3;
         const int8_t *src = (const int8_t *)payload;
+        double sum_p[4] = { 0.0, 0.0, 0.0, 0.0 };
         for (size_t i = 0; i < n_samp; i++) {
+            for (int a = 0; a < 4; a++) {
+                int ii = src[8 * i + 2 * a];
+                int qq = src[8 * i + 2 * a + 1];
+                sum_p[a] += (double)(ii * ii + qq * qq);
+            }
             iq_buf[2 * i]     = src[8 * i + 2 * ant];
             iq_buf[2 * i + 1] = src[8 * i + 2 * ant + 1];
+        }
+        for (int a = 0; a < 4; a++) {
+            double avg = sum_p[a] / (double)n_samp;
+            float db = (avg > 1e-6) ? (10.0f * log10f((float)(avg / (127.0 * 127.0))) - (float)gain_db - 30.0f) : SDR_DB_MIN_DEF;
+            ctx->last_ant_dbm[a] = db < SDR_DB_MIN_DEF ? SDR_DB_MIN_DEF : db;
         }
         sdr_fft_welch_iq8(&ctx->fft, iq_buf, n_samp, out_dbm, gain_db, 0);
     } else if (fmt == IQP_FMT_IQ8_MRC4) {
@@ -114,7 +124,6 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         if (n_samp > 2048u) n_samp = 2048u;
         sdr_fft_welch_iq8(&ctx->fft, iq, n_samp, out_dbm, gain_db, up_bits);
     } else {
-        /* Fallback for PHASE8 / PH8X2: use calibrated frame peak level across window */
         float pk = f->u.h.peak > 0 ? (float)f->u.h.peak : 1.0f;
         float dbm = 20.0f * log10f(pk / 2047.0f) - (float)gain_db - 30.0f;
         if (dbm < SDR_DB_MIN_DEF) dbm = SDR_DB_MIN_DEF;
@@ -145,17 +154,14 @@ static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
 }
 
 #ifndef TG_HOST
-/* Minimal 5x7 uppercase/digit/symbol bitmap font for direct tg_ui_pixels() HUD text. */
 static void draw_char(uint32_t *px, int x0, int y0, char c, int scale, uint32_t col)
 {
     static const uint8_t G[44][7] = {
-        /* 0-9 */
         {0x0e,0x11,0x13,0x15,0x19,0x11,0x0e},{0x04,0x0c,0x04,0x04,0x04,0x04,0x0e},
         {0x0e,0x11,0x01,0x02,0x04,0x08,0x1f},{0x1f,0x02,0x04,0x02,0x01,0x11,0x0e},
         {0x02,0x06,0x0a,0x12,0x1f,0x02,0x02},{0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e},
         {0x06,0x08,0x10,0x1e,0x11,0x11,0x0e},{0x1f,0x01,0x02,0x04,0x08,0x08,0x08},
         {0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e},{0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c},
-        /* A-Z */
         {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11},{0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e},
         {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e},{0x1c,0x12,0x11,0x11,0x11,0x12,0x1c},
         {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f},{0x1f,0x10,0x10,0x1e,0x10,0x10,0x10},
@@ -169,7 +175,6 @@ static void draw_char(uint32_t *px, int x0, int y0, char c, int scale, uint32_t 
         {0x11,0x11,0x11,0x11,0x11,0x11,0x0e},{0x11,0x11,0x11,0x11,0x11,0x0a,0x04},
         {0x11,0x11,0x11,0x15,0x15,0x1b,0x11},{0x11,0x11,0x0a,0x04,0x0a,0x11,0x11},
         {0x11,0x11,0x0a,0x04,0x04,0x04,0x04},{0x1f,0x01,0x02,0x04,0x08,0x10,0x1f},
-        /* symbols: . - + : / ( ) | */
         {0x00,0x00,0x00,0x00,0x00,0x0c,0x0c},{0x00,0x00,0x00,0x1f,0x00,0x00,0x00},
         {0x00,0x04,0x04,0x1f,0x04,0x04,0x00},{0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00},
         {0x01,0x02,0x02,0x04,0x08,0x08,0x10},{0x02,0x04,0x08,0x08,0x08,0x04,0x02},
@@ -206,6 +211,79 @@ static void draw_text(uint32_t *px, int x, int y, const char *s, int scale, uint
     for (; *s; s++, x += 6 * scale) draw_char(px, x, y, *s, scale, col);
 }
 
+static void fill_rect(uint32_t *px, int x0, int y0, int w, int h, uint32_t col)
+{
+    for (int y = y0; y < y0 + h; y++) {
+        if (y < 0 || y >= TG_UI_H) continue;
+        uint32_t *row = px + (size_t)y * TG_UI_W;
+        for (int x = x0; x < x0 + w; x++) {
+            if (x >= 0 && x < TG_UI_W) row[x] = col;
+        }
+    }
+}
+
+static void draw_channel_overlay(uint32_t *px, const sdr_ui_state_t *ui)
+{
+    int n = 0;
+    const sdr_channel_t *tbl = sdr_overlay_table(ui->overlay, &n);
+    float span = ui->win_hi_mhz - ui->win_lo_mhz;
+    if (!tbl || n <= 0 || span <= 0.0f) return;
+
+    for (int i = 0; i < n; i++) {
+        if (tbl[i].center_mhz < ui->win_lo_mhz || tbl[i].center_mhz > ui->win_hi_mhz) continue;
+        int x = (int)(((tbl[i].center_mhz - ui->win_lo_mhz) / span) * (float)(TG_UI_W - 1));
+        if (x < 0 || x >= TG_UI_W) continue;
+        for (int y = 80; y < 520; y += 4) px[(size_t)y * TG_UI_W + x] = 0xff304860u;
+        draw_text(px, x + 4, 88, tbl[i].name, 2, 0xff80b8e0u);
+    }
+}
+
+static void draw_df_panel(uint32_t *px, const sdr_df_t *df)
+{
+    /* Right-hand DF overlay panel: 4-antenna bars + 360-deg polar RSSI rose */
+    fill_rect(px, 1460, 540, 440, 460, 0xff0d151du);
+
+    /* 4-antenna power bars */
+    for (int a = 0; a < 4; a++) {
+        float norm = (df->ant_dbm[a] - SDR_DB_MIN_DEF) / (SDR_DB_MAX_DEF - SDR_DB_MIN_DEF);
+        if (norm < 0.0f) norm = 0.0f;
+        if (norm > 1.0f) norm = 1.0f;
+        int bh = (int)(norm * 140.0f);
+        int bx = 1485 + a * 48;
+        uint32_t col = (a == df->strongest_ant) ? 0xff34f5a4u : 0xff3b8cf6u;
+        fill_rect(px, bx, 700 - bh, 32, bh, col);
+        char lbl[4] = { 'A', (char)('0' + a), 0, 0 };
+        draw_text(px, bx + 4, 710, lbl, 2, 0xffffffffu);
+    }
+
+    /* 360-degree polar RSSI rose */
+    const int cx = 1775, cy = 770, rmax = 110;
+    for (int i = 0; i < SDR_DF_BINS; i++) {
+        if (!df->polar_seen[i]) continue;
+        float ang = (((float)i + 0.5f) * (360.0f / (float)SDR_DF_BINS) - 90.0f) * (float)(M_PI / 180.0);
+        float norm = (df->polar_dbm[i] - SDR_DB_MIN_DEF) / (SDR_DB_MAX_DEF - SDR_DB_MIN_DEF);
+        if (norm < 0.05f) norm = 0.05f;
+        if (norm > 1.0f) norm = 1.0f;
+        int r = (int)(norm * (float)rmax);
+        for (int k = 0; k <= r; k += 2) {
+            int x = cx + (int)(cosf(ang) * (float)k);
+            int y = cy + (int)(sinf(ang) * (float)k);
+            if (x >= 0 && x < TG_UI_W && y >= 0 && y < TG_UI_H) px[(size_t)y * TG_UI_W + x] = 0xffffb020u;
+        }
+    }
+    /* Current heading needle */
+    float hang = (df->heading_deg - 90.0f) * (float)(M_PI / 180.0);
+    for (int k = 0; k <= rmax; k++) {
+        int x = cx + (int)(cosf(hang) * (float)k);
+        int y = cy + (int)(sinf(hang) * (float)k);
+        if (x >= 0 && x < TG_UI_W && y >= 0 && y < TG_UI_H) px[(size_t)y * TG_UI_W + x] = 0xffffffffu;
+    }
+
+    char info[64];
+    snprintf(info, sizeof info, "HDG %.0f | BEST %.0f", df->heading_deg, df->best_deg);
+    draw_text(px, 1480, 955, info, 2, 0xffd0e8ffu);
+}
+
 static sdr_key_t map_tg_key(int k)
 {
     switch (k) {
@@ -230,13 +308,13 @@ static int poll_keys(tg_ui *g_ui, sdr_ui_state_t *ui)
 }
 
 static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench,
-                     const capture_ctx_t *cap)
+                     const capture_ctx_t *cap, const sdr_df_t *df)
 {
+    draw_channel_overlay(px, ui);
+    if (ui->mode == SDR_MODE_DF) draw_df_panel(px, df);
+
     uint32_t top_col = bench->overload ? 0xffc02020u : 0xff101a24u;
-    for (int y = 0; y < 80; y++) {
-        uint32_t *row = px + (size_t)y * TG_UI_W;
-        for (int x = 0; x < TG_UI_W; x++) row[x] = top_col;
-    }
+    fill_rect(px, 0, 0, TG_UI_W, 80, top_col);
 
     char top[160];
     snprintf(top, sizeof top, "SDR %s | %s | %s | PK %.1f MHZ %.0f DBM (%s %+.1f) | F:%u/%u",
@@ -247,10 +325,7 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
     draw_text(px, 24, 24, top, 3, 0xffffffffu);
 
     uint32_t bot_col = ui->qb_open ? 0xff1b3348u : 0xff101a24u;
-    for (int y = 1020; y < TG_UI_H; y++) {
-        uint32_t *row = px + (size_t)y * TG_UI_W;
-        for (int x = 0; x < TG_UI_W; x++) row[x] = bot_col;
-    }
+    fill_rect(px, 0, 1020, TG_UI_W, 60, bot_col);
 
     char bot[160];
     if (ui->qb_open) {
@@ -332,12 +407,10 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 
     capture_ctx_t cap;
     memset(&cap, 0, sizeof cap);
-    cap.ant_mask = RADIO_ALL;
     sdr_fft_init(&cap.fft);
 
     int streaming_live = 0;
     int live_mhz = 0;
-    int live_ant = 0;
     int quit = 0;
 
     while (!*stop && !quit) {
@@ -364,7 +437,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             ui.peak_reset_req = 0;
         }
 
-        cap.ant_mask = (ui.ant_mode == 0) ? RADIO_ALL : (1 << (ui.ant_mode - 1));
+        /* Always stream RADIO_ALL (0x0f) with IQP_F_FOUR and select antenna in software. */
+        cap.ant_idx = (ui.ant_mode >= 1 && ui.ant_mode <= 4) ? (ui.ant_mode - 1) : 0;
         int any_clip = 0;
         float span_mhz = ui.win_hi_mhz - ui.win_lo_mhz;
         if (span_mhz < 8.0f) span_mhz = 8.0f;
@@ -373,12 +447,11 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 
         if (ui.span == SDR_SPAN_LIVE) {
             int target_mhz = (int)(ui.center_mhz + 0.5f);
-            if (!streaming_live || live_mhz != target_mhz || live_ant != cap.ant_mask) {
+            if (!streaming_live || live_mhz != target_mhz) {
                 if (streaming_live) { radio_stop(); streaming_live = 0; }
-                if (radio_tune(target_mhz) == 0 && radio_start(cap.ant_mask, SDR_IQ_FLAGS) == 0) {
+                if (radio_tune(target_mhz) == 0 && radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
                     streaming_live = 1;
                     live_mhz = target_mhz;
-                    live_ant = cap.ant_mask;
                 }
             }
             if (streaming_live) {
@@ -399,7 +472,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 if (ui.span != start_span) break;
 #endif
                 if (radio_tune((int)(f + 0.5f)) != 0) continue;
-                if (radio_start(cap.ant_mask, SDR_IQ_FLAGS) != 0) continue;
+                if (radio_start(RADIO_ALL, SDR_IQ_FLAGS) != 0) continue;
 
                 int clipped = 0, used_gain = 0;
                 if (sdr_hdr_capture_window(ui.gain, sparrow_capture_cb, &cap,
@@ -440,7 +513,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                       live_dbm, peak_dbm, ui.ref_frozen ? ref_dbm : NULL,
                       SDR_DISP_BINS, SDR_DB_MIN_DEF, SDR_DB_MAX_DEF);
         sdr_wf_blit(&wf, px, TG_UI_W, TG_UI_H, 0, 540);
-        draw_hud(px, &ui, &bench, &cap);
+        draw_hud(px, &ui, &bench, &cap, &df);
         tg_ui_present(g_ui);
 #endif
     }
