@@ -5,9 +5,9 @@
  *       * UI + Input thread (main): runs at ~60 Hz on tg_ui_key(16), handles joystick/OK/BACK,
  *         IMU yaw, spectrum/waterfall rendering, and pushes UI config changes via sdr_shared_t.
  *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start_chunk/stop/close,
- *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), runs 1024-pt
- *         Welch FFT over all 3966 frame samples with full-frame DC removal, and publishes live_dbm
- *         + hw_pwr + sweep progress to UI thread.
+ *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), drops frame 0
+ *         as settle guard, averages 3 frames (18 Welch 1024-pt FFT segments, 11,898 samples) with
+ *         full-frame DC removal, and publishes live_dbm + hw_pwr + sweep progress to UI thread.
  *   - Sweep passband: 8 MHz step with ±4.5 MHz flat passband (1 MHz overlap inside bw=4 LPF)
  *     to eliminate inter-window stopband gaps.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
@@ -42,10 +42,11 @@
 #define SDR_DISP_BINS      512
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
 #define SDR_SETTLE_FRAMES  1
+#define SDR_AVG_FRAMES     3
 #define SDR_FRAME_TMO_MS   120
 #define SDR_SWEEP_STEP_MHZ 8.0f
 #define SDR_SWEEP_HALF_MHZ 4.5f
-#define SDR_SWEEP_CHUNK    4u
+#define SDR_SWEEP_CHUNK    5u
 #define SDR_LO_OFFSET_MHZ  0.5f
 
 typedef struct {
@@ -216,25 +217,55 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         ctx->tuned_gain_db = gain_db;
     }
 
-    radio_frame_t *f = NULL;
-    int settled = 0;
-    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 4; tries++) {
-        f = radio_next(SDR_FRAME_TMO_MS);
+    /* Discard SDR_SETTLE_FRAMES initial frame(s) to absorb residual RFIC unmute transient. */
+    for (int s = 0; s < SDR_SETTLE_FRAMES; s++) {
+        radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
         if (!f) { ctx->frames_tmo++; return -1; }
+        radio_done();
+    }
+
+    /* Average SDR_AVG_FRAMES consecutive frames (18 Welch 1024-pt segments) in linear power. */
+    double acc_lin[SDR_FFT_N];
+    for (int i = 0; i < SDR_FFT_N; i++) acc_lin[i] = 0.0;
+
+    float frame_dbm[SDR_FFT_N];
+    uint16_t max_pk = 0;
+    int got = 0;
+    uint64_t fft_us = 0;
+
+    for (int k = 0; k < SDR_AVG_FRAMES; k++) {
+        radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+        if (!f) {
+            if (got == 0) { ctx->frames_tmo++; return -1; }
+            break;
+        }
         if (f->u.h.n >= SDR_FFT_N) {
-            if (++settled >= SDR_SETTLE_FRAMES) break;
+            uint64_t tf0 = now_us();
+            uint16_t pk = 0;
+            process_frame(ctx, f, gain_db, frame_dbm, &pk);
+            fft_us += now_us() - tf0;
+            if (pk > max_pk) max_pk = pk;
+            for (int i = 0; i < SDR_FFT_N; i++) {
+                acc_lin[i] += pow(10.0, (double)frame_dbm[i] * 0.1);
+            }
+            got++;
+            ctx->frames_ok++;
         }
         radio_done();
-        f = NULL;
     }
-    if (!f) { ctx->frames_tmo++; return -1; }
 
-    uint64_t t1 = now_us();
-    ctx->last_cap_ms = (float)(t1 - t0) * 1e-3f;
-    ctx->frames_ok++;
-    process_frame(ctx, f, gain_db, out_dbm, out_peak);
-    ctx->last_fft_ms = (float)(now_us() - t1) * 1e-3f;
-    radio_done();
+    if (got == 0) { ctx->frames_tmo++; return -1; }
+
+    for (int i = 0; i < SDR_FFT_N; i++) {
+        double avg = acc_lin[i] / (double)got;
+        float db = (avg > 1e-13) ? (float)(10.0 * log10(avg)) : SDR_DBM_FLOOR;
+        out_dbm[i] = (db < SDR_DBM_FLOOR) ? SDR_DBM_FLOOR : db;
+    }
+    if (out_peak) *out_peak = max_pk;
+
+    uint64_t total_us = now_us() - t0;
+    ctx->last_fft_ms = (float)fft_us * 1e-3f;
+    ctx->last_cap_ms = (total_us > fft_us) ? (float)(total_us - fft_us) * 1e-3f : 0.0f;
     return 0;
 }
 
@@ -614,6 +645,10 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
                      float ms_tune, float ms_cap, float ms_fft, float ms_stop, float ms_draw,
                      float ms_sweep, int last_key)
 {
+    /* Clear the 20-px divider gap between spectrum (y=80..520) and waterfall (y=540..1020)
+     * so moving the cursor does not leave stale vertical ticks. */
+    fill_rect(px, 0, 520, TG_UI_W, 20, 0xff080d12u);
+
     draw_channel_overlay(px, ui);
     if (ui->mode == SDR_MODE_DF) draw_df_panel(px, df);
 
