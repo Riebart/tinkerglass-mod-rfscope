@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * main.c — On-device entry point for tinkerglass-mod-sdr (riebart_sdr).
+ *   - Calls radio_park() BEFORE radio_open() so radio_park()'s close(R.fd) does not clobber R.fd.
  *   - Streams RADIO_ALL with IQP_F_FOUR (IQP_FMT_IQ8X4) and deinterleaves Ant 0..3 in software
  *     while computing live 4-antenna RMS power for DF mode.
  *   - Polls tg_ui_key() on every 8 MHz step for instant joystick & BACK responsiveness.
@@ -298,7 +299,7 @@ static int poll_keys(tg_ui *g_ui, sdr_ui_state_t *ui)
 {
     for (;;) {
         int tk = tg_ui_key(g_ui, 0);
-        if (tk == 0) return 0;
+        if (tk <= 0) return 0;
         if (sdr_ui_handle_key(ui, map_tg_key(tk))) return 1;
     }
 }
@@ -366,6 +367,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     }
 #endif
 
+    /* radio_park() opens & closes R.fd internally, so it MUST run before radio_open()! */
+    radio_park(2000, stop);
     if (radio_open() != 0) {
         fprintf(stderr, "sdr: radio_open failed\n");
 #ifndef TG_HOST
@@ -374,7 +377,6 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 #endif
         return 1;
     }
-    radio_park(2000, stop);
 
     sdr_ui_state_t ui;
     sdr_ui_state_init(&ui);
