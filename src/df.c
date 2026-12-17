@@ -98,7 +98,6 @@ uint32_t sdr_df_pick_bank(const uint32_t raw_pwr[4],
 void sdr_df_update_hw_pwr(sdr_df_t *df, const uint32_t raw_pwr[4], int active_gain_db)
 {
     if (!df || !raw_pwr) return;
-    float dbm[4];
     uint32_t best_sc = 0;
     int best = 0;
     float mx = -95.0f, mn = -10.0f;
@@ -108,7 +107,6 @@ void sdr_df_update_hw_pwr(sdr_df_t *df, const uint32_t raw_pwr[4], int active_ga
         float v = (p > 0u) ? (float)(10.0 * log10((double)p) - (double)active_gain_db - 98.0) : -95.0f;
         if (v < -95.0f) v = -95.0f;
         if (v > -10.0f) v = -10.0f;
-        dbm[c] = v;
         df->ant_dbm[c] = v;
         if (v > mx) mx = v;
         if (v < mn) mn = v;
