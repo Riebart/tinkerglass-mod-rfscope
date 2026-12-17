@@ -7,6 +7,8 @@
  *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start_chunk/stop/close,
  *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), runs Welch
  *         FFT + 4-ant power, and publishes live_dbm + hw_pwr + sweep progress to UI thread.
+ *   - Sweep passband: 8 MHz step with ±4.5 MHz flat passband (1 MHz overlap inside bw=4 LPF)
+ *     to eliminate inter-window stopband gaps.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
  */
 #include <math.h>
@@ -40,8 +42,8 @@
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
 #define SDR_SETTLE_FRAMES  1
 #define SDR_FRAME_TMO_MS   120
-#define SDR_SWEEP_STEP_MHZ 12.0f
-#define SDR_SWEEP_HALF_MHZ 6.5f
+#define SDR_SWEEP_STEP_MHZ 8.0f
+#define SDR_SWEEP_HALF_MHZ 4.5f
 #define SDR_SWEEP_CHUNK    4u
 #define SDR_LO_OFFSET_MHZ  0.5f
 
@@ -68,6 +70,7 @@ typedef struct {
     int             stop;
 
     /* UI -> RF config */
+    sdr_mode_t      mode;
     sdr_span_t      span;
     sdr_gain_mode_t gain;
     float           win_lo_mhz;
@@ -278,6 +281,7 @@ static void *rf_thread_fn(void *arg)
 
     while (!rf_should_stop(sh)) {
         pthread_mutex_lock(&sh->mu);
+        sdr_mode_t      mode    = sh->mode;
         sdr_span_t      span    = sh->span;
         sdr_gain_mode_t gain    = sh->gain;
         float           win_lo  = sh->win_lo_mhz;
@@ -317,7 +321,7 @@ static void *rf_thread_fn(void *arg)
                                                hw_agc_set_gain, hw_agc_read_pwr,
                                                hw_agc_sleep_ms, &true_dbm);
                         init_g = live_agc_gain;
-                    } else if (radio_read_pwr(actx.last_pwr) == 0) {
+                    } else if (mode == SDR_MODE_DF && radio_read_pwr(actx.last_pwr) == 0) {
                         actx.valid = 1;
                     }
                     if (radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
@@ -391,7 +395,7 @@ static void *rf_thread_fn(void *arg)
                 radio_gain(init_g);
                 if (radio_tune(tune_mhz) != 0) continue;
                 uint32_t step_pwr[4] = {0, 0, 0, 0};
-                int pwr_ok = (radio_read_pwr(step_pwr) == 0);
+                int pwr_ok = (mode == SDR_MODE_DF && radio_read_pwr(step_pwr) == 0);
                 if (radio_start_chunk(RADIO_ALL, SDR_IQ_FLAGS, SDR_SWEEP_CHUNK) != 0) continue;
                 float ms_tune = (float)(now_us() - tt) * 1e-3f;
                 cap.tuned_gain_db = init_g;
@@ -689,6 +693,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     memset(&sh, 0, sizeof sh);
     pthread_mutex_init(&sh.mu, NULL);
     sh.ext_stop   = stop;
+    sh.mode       = ui.mode;
     sh.span       = ui.span;
     sh.gain       = ui.gain;
     sh.win_lo_mhz = ui.win_lo_mhz;
@@ -762,9 +767,10 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 #endif
 
         pthread_mutex_lock(&sh.mu);
-        if (sh.span != ui.span || sh.gain != ui.gain || sh.ant_mode != ui.ant_mode ||
-            sh.win_lo_mhz != ui.win_lo_mhz || sh.win_hi_mhz != ui.win_hi_mhz ||
-            sh.center_mhz != ui.center_mhz) {
+        if (sh.mode != ui.mode || sh.span != ui.span || sh.gain != ui.gain ||
+            sh.ant_mode != ui.ant_mode || sh.win_lo_mhz != ui.win_lo_mhz ||
+            sh.win_hi_mhz != ui.win_hi_mhz || sh.center_mhz != ui.center_mhz) {
+            sh.mode       = ui.mode;
             sh.span       = ui.span;
             sh.gain       = ui.gain;
             sh.ant_mode   = ui.ant_mode;

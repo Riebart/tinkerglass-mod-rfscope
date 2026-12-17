@@ -311,7 +311,7 @@ static int read_exact(void *dst, unsigned n) {
             continue;
         }
         if (R.have) { R.have = 0; if (submit_in((R.head + URBS - 1) % URBS) < 0) return -1; }
-        struct usbdevfs_urb *u = reap(1000);
+        struct usbdevfs_urb *u = reap(__atomic_load_n(&R.stop, __ATOMIC_ACQUIRE) ? 200 : 1000);
         if (!u || u->status != 0) return -1;
         if (u == &g_out) continue;
         if (u != &R.in[R.head]) return -1;
