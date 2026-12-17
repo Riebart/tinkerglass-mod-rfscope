@@ -640,6 +640,33 @@ static sdr_key_t map_tg_key(int k)
     }
 }
 
+static void draw_quickbar(uint32_t *px, const sdr_ui_state_t *ui)
+{
+    char items[SDR_QB_COUNT][32];
+    snprintf(items[SDR_QB_MODE],     sizeof items[0], "MODE:%s", sdr_mode_label(ui->mode));
+    snprintf(items[SDR_QB_GAIN],     sizeof items[0], "GAIN:%s", sdr_gain_label(ui->gain));
+    snprintf(items[SDR_QB_OVERLAY],  sizeof items[0], "OVL:%s",  sdr_overlay_label(ui->overlay));
+    snprintf(items[SDR_QB_REF],      sizeof items[0], "REF:%s",  ui->ref_frozen ? "ON" : "OFF");
+    snprintf(items[SDR_QB_ZERO_HDG], sizeof items[0], "ZERO HDG");
+    snprintf(items[SDR_QB_ANT],      sizeof items[0], "ANT:%d",  ui->ant_mode);
+
+    const int scale = 2;
+    const int char_w = 6 * scale;
+    const int pad_x = 14;
+    int x = 18;
+    for (int i = 0; i < SDR_QB_COUNT; i++) {
+        int len = (int)strlen(items[i]);
+        int pill_w = len * char_w + pad_x * 2;
+        int sel = (i == ui->qb_sel);
+        uint32_t bg = sel ? 0xff34f5a4u : 0xff142536u;
+        uint32_t fg = sel ? 0xff080d12u : 0xffd0e8ffu;
+        fill_rect(px, x, 1028, pill_w, 44, bg);
+        draw_text(px, x + pad_x, 1043, items[i], scale, fg);
+        x += pill_w + 12;
+    }
+    draw_text(px, x + 6, 1043, "UP/DN:CHG  BACK:EXIT", 2, 0xff80a0c0u);
+}
+
 static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench,
                      const sdr_df_t *df, uint32_t f_ok, uint32_t f_tmo, float sweep_frac,
                      float ms_tune, float ms_cap, float ms_fft, float ms_stop, float ms_draw,
@@ -680,22 +707,20 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
     (void)ms_draw; (void)ms_sweep; (void)last_key;
 #endif
 
-    uint32_t bot_col = ui->qb_open ? 0xff1b3348u : 0xff101a24u;
+    uint32_t bot_col = ui->qb_open ? 0xff0c1926u : 0xff101a24u;
     fill_rect(px, 0, 1020, TG_UI_W, 60, bot_col);
 
-    char bot[160];
     if (ui->qb_open) {
-        snprintf(bot, sizeof bot, "QUICKBAR: MODE:%s | GAIN:%s | OVL:%s | REF:%s | ANT:%d  (BACK CLOSES)",
-                 sdr_mode_label(ui->mode), sdr_gain_label(ui->gain),
-                 sdr_overlay_label(ui->overlay), ui->ref_frozen ? "ON" : "OFF", ui->ant_mode);
+        draw_quickbar(px, ui);
     } else {
+        char bot[160];
         snprintf(bot, sizeof bot, "CUR %.1f | CLN %s | FLR %.0f | %.0f-%.0f | UP/DN ZOOM | OK MENU",
                  ui->cursor_mhz,
                  (bench->clean_ch_name && bench->clean_ch_name[0]) ? bench->clean_ch_name : "--",
                  bench->noise_floor_dbm,
                  ui->win_lo_mhz, ui->win_hi_mhz);
+        draw_text(px, 24, 1038, bot, 3, 0xffd0e8ffu);
     }
-    draw_text(px, 24, 1038, bot, 3, 0xffd0e8ffu);
 
     float span = ui->win_hi_mhz - ui->win_lo_mhz;
     if (span > 0.0f) {
