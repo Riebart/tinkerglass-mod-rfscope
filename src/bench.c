@@ -7,14 +7,31 @@
 #include <string.h>
 
 static const sdr_channel_t CH_ANALOG[] = {
+    /* Raceband (R1..R8) */
     { "R1", 5658.0f, 20.0f }, { "R2", 5695.0f, 20.0f },
     { "R3", 5732.0f, 20.0f }, { "R4", 5769.0f, 20.0f },
     { "R5", 5806.0f, 20.0f }, { "R6", 5843.0f, 20.0f },
     { "R7", 5880.0f, 20.0f }, { "R8", 5917.0f, 20.0f },
+    /* Fatshark / ImmersionRC (F1..F8) */
     { "F1", 5740.0f, 20.0f }, { "F2", 5760.0f, 20.0f },
     { "F3", 5780.0f, 20.0f }, { "F4", 5800.0f, 20.0f },
     { "F5", 5820.0f, 20.0f }, { "F6", 5840.0f, 20.0f },
     { "F7", 5860.0f, 20.0f }, { "F8", 5880.0f, 20.0f },
+    /* Boscam A (A1..A8) */
+    { "A1", 5865.0f, 20.0f }, { "A2", 5845.0f, 20.0f },
+    { "A3", 5825.0f, 20.0f }, { "A4", 5805.0f, 20.0f },
+    { "A5", 5785.0f, 20.0f }, { "A6", 5765.0f, 20.0f },
+    { "A7", 5745.0f, 20.0f }, { "A8", 5725.0f, 20.0f },
+    /* Boscam B (B1..B8) */
+    { "B1", 5733.0f, 20.0f }, { "B2", 5752.0f, 20.0f },
+    { "B3", 5771.0f, 20.0f }, { "B4", 5790.0f, 20.0f },
+    { "B5", 5809.0f, 20.0f }, { "B6", 5828.0f, 20.0f },
+    { "B7", 5847.0f, 20.0f }, { "B8", 5866.0f, 20.0f },
+    /* Boscam E (E1..E8) */
+    { "E1", 5705.0f, 20.0f }, { "E2", 5685.0f, 20.0f },
+    { "E3", 5665.0f, 20.0f }, { "E4", 5645.0f, 20.0f },
+    { "E5", 5885.0f, 20.0f }, { "E6", 5905.0f, 20.0f },
+    { "E7", 5925.0f, 20.0f }, { "E8", 5945.0f, 20.0f },
 };
 
 static const sdr_channel_t CH_O4[] = {
@@ -146,7 +163,6 @@ int sdr_bench_measure(const float *bins_dbm,
         if (bins_dbm[i] > pk_v) { pk_v = bins_dbm[i]; pk = i; }
     }
 
-    /* Adaptive median noise floor across the active spectrum window. */
     float sorted[512];
     int m = n_bins < 512 ? n_bins : 512;
     for (int i = 0; i < m; i++) sorted[i] = bins_dbm[i];
@@ -171,7 +187,6 @@ int sdr_bench_measure(const float *bins_dbm,
     out->peak_dbm = pk_v;
     out->overload = clipped ? 1 : 0;
 
-    /* -3 dB occupied bandwidth around peak */
     float thr = pk_v - 3.0f;
     int lo = pk, hi = pk;
     while (lo > 0 && bins_dbm[lo - 1] >= thr) lo--;
@@ -192,7 +207,6 @@ int sdr_bench_measure(const float *bins_dbm,
         out->ref_delta_db = pk_v - ref_dbm[pk];
     }
 
-    /* Rank overlay channels inside the active window to recommend cleanest open channel. */
     out->clean_ch_name = "";
     int tbl_n = 0;
     const sdr_channel_t *tbl = sdr_overlay_table(ovl, &tbl_n);

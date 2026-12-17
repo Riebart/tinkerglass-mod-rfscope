@@ -5,13 +5,8 @@
  *       * UI + Input thread (main): runs at ~60 Hz on tg_ui_key(16), handles joystick/OK/BACK,
  *         IMU yaw, spectrum/waterfall rendering, and pushes UI config changes via sdr_shared_t.
  *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start_chunk/stop/close,
- *         streams RADIO_ALL (IQ8X4), runs Welch FFT + 4-ant RMS power, and publishes live_dbm
- *         + sweep progress + perf timings back to the UI thread.
- *   - Phase 1 RF accuracy & sweep speed:
- *       * Exact Band 4 physical LO raster: f_MHz = tune_mhz + 0.5 MHz.
- *       * 35 ms post-CMD_TUNE RFIC unmute settle in radio_tune() (eliminates muted windows).
- *       * 12 MHz step with ±6.5 MHz overlap (41 steps, alias-free at 15.36 MSPS) and non-wiping
- *         slice_max[] stitching.
+ *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), runs Welch
+ *         FFT + 4-ant power, and publishes live_dbm + hw_pwr + sweep progress to UI thread.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
  */
 #include <math.h>
@@ -62,6 +57,12 @@ typedef struct {
 } capture_ctx_t;
 
 typedef struct {
+    int      tune_mhz;
+    uint32_t last_pwr[4];
+    int      valid;
+} hw_agc_ctx_t;
+
+typedef struct {
     pthread_mutex_t mu;
     const volatile int *ext_stop;
     int             stop;
@@ -78,6 +79,9 @@ typedef struct {
     /* RF -> UI live snapshot */
     float           live_dbm[SDR_DISP_BINS];
     float           ant_dbm[4];
+    uint32_t        hw_pwr[4];
+    int             hw_pwr_valid;
+    int             hw_gain_db;
     int             any_clip;
     float           sweep_frac;
     uint32_t        sweep_seq;
@@ -106,6 +110,31 @@ static int find_hook(char *out, size_t n)
     *slash = '\0';
     int k = snprintf(out, n, "%s/assets/radio_hook.bin", exe);
     return (k > 0 && (size_t)k < n) ? 0 : -1;
+}
+
+static int hw_agc_set_gain(void *vctx, int gain_db)
+{
+    hw_agc_ctx_t *c = (hw_agc_ctx_t *)vctx;
+    radio_gain(gain_db);
+    return radio_tune(c->tune_mhz);
+}
+
+static double hw_agc_read_pwr(void *vctx)
+{
+    hw_agc_ctx_t *c = (hw_agc_ctx_t *)vctx;
+    if (radio_read_pwr(c->last_pwr) != 0) return 0.0;
+    c->valid = 1;
+    uint32_t mx = 0;
+    for (int i = 0; i < 4; i++) {
+        if (c->last_pwr[i] > mx) mx = c->last_pwr[i];
+    }
+    return (double)mx;
+}
+
+static void hw_agc_sleep_ms(void *vctx, int ms)
+{
+    (void)vctx;
+    if (ms > 0) usleep((useconds_t)ms * 1000u);
 }
 
 static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_db,
@@ -238,12 +267,14 @@ static void *rf_thread_fn(void *arg)
     cap.tuned_gain_db = RADIO_GAIN_NONE;
     sdr_fft_init(&cap.fft);
 
+    sdr_agc_cfg_t agc_cfg = sdr_agc_default_cfg();
     float local_live[SDR_DISP_BINS];
     float win_dbm[SDR_FFT_N];
     reset_trace(local_live, SDR_DISP_BINS, SDR_DB_MIN_DEF);
     uint32_t last_gen = 0xffffffffu;
     int streaming_live = 0;
     int live_mhz = 0;
+    int live_agc_gain = SDR_GAIN_HIGH_DB;
 
     while (!rf_should_stop(sh)) {
         pthread_mutex_lock(&sh->mu);
@@ -271,22 +302,43 @@ static void *rf_thread_fn(void *arg)
         if (span == SDR_SPAN_LIVE) {
             int target_mhz = (int)(center + 0.5f);
             float ms_tune = 0.0f;
+            hw_agc_ctx_t actx = { .tune_mhz = target_mhz, .last_pwr = {0, 0, 0, 0}, .valid = 0 };
+
             if (!streaming_live || live_mhz != target_mhz) {
                 if (streaming_live) { radio_stop(); streaming_live = 0; }
                 uint64_t tt = now_us();
                 int init_g = (gain == SDR_GAIN_LOW) ? SDR_GAIN_LOW_DB : SDR_GAIN_HIGH_DB;
                 radio_gain(init_g);
-                if (radio_tune(target_mhz) == 0 && radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
-                    streaming_live = 1;
-                    live_mhz = target_mhz;
-                    cap.tuned_gain_db = init_g;
+                if (radio_tune(target_mhz) == 0) {
+                    if (gain == SDR_GAIN_AUTO) {
+                        int true_dbm = -95;
+                        live_agc_gain = init_g;
+                        sdr_auto_gain_converge(&actx, &agc_cfg, &live_agc_gain,
+                                               hw_agc_set_gain, hw_agc_read_pwr,
+                                               hw_agc_sleep_ms, &true_dbm);
+                        init_g = live_agc_gain;
+                    } else if (radio_read_pwr(actx.last_pwr) == 0) {
+                        actx.valid = 1;
+                    }
+                    if (radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
+                        streaming_live = 1;
+                        live_mhz = target_mhz;
+                        cap.tuned_gain_db = init_g;
+                    }
                 }
                 ms_tune = (float)(now_us() - tt) * 1e-3f;
             }
             if (streaming_live) {
-                int clipped = 0, used_gain = 0;
-                if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
-                                           win_dbm, &clipped, &used_gain) == 0) {
+                int clipped = 0, used_gain = cap.tuned_gain_db;
+                if (gain == SDR_GAIN_AUTO) {
+                    uint16_t pk = 0;
+                    if (sparrow_capture_cb(&cap, cap.tuned_gain_db, win_dbm, &pk) == 0) {
+                        if (pk > SDR_CLIP_PEAK) any_clip = 1;
+                        map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
+                                           span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                    }
+                } else if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
+                                                  win_dbm, &clipped, &used_gain) == 0) {
                     if (clipped) any_clip = 1;
                     map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
                                        span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
@@ -296,6 +348,11 @@ static void *rf_thread_fn(void *arg)
             pthread_mutex_lock(&sh->mu);
             memcpy(sh->live_dbm, local_live, sizeof local_live);
             memcpy(sh->ant_dbm, cap.last_ant_dbm, sizeof sh->ant_dbm);
+            if (actx.valid) {
+                memcpy(sh->hw_pwr, actx.last_pwr, sizeof sh->hw_pwr);
+                sh->hw_pwr_valid = 1;
+                sh->hw_gain_db   = cap.tuned_gain_db;
+            }
             sh->any_clip   = any_clip;
             sh->sweep_frac = 1.0f;
             sh->sweep_seq++;
@@ -311,6 +368,7 @@ static void *rf_thread_fn(void *arg)
             if (streaming_live) { radio_stop(); streaming_live = 0; }
             int init_g = (gain == SDR_GAIN_LOW) ? SDR_GAIN_LOW_DB : SDR_GAIN_HIGH_DB;
             int aborted = 0;
+            int last_tune_mhz = -1;
 
             for (float f = win_lo + SDR_SWEEP_HALF_MHZ;
                  f <= win_hi + SDR_SWEEP_HALF_MHZ - 0.5f;
@@ -319,21 +377,26 @@ static void *rf_thread_fn(void *arg)
                 if (tune_f > 5968.0f) tune_f = 5968.0f;
                 if (tune_f < 5472.0f) tune_f = 5472.0f;
 
+                int tune_mhz = (int)(tune_f + 0.5f);
+                if (tune_mhz == last_tune_mhz) break;
+                last_tune_mhz = tune_mhz;
+
                 if (rf_should_stop(sh)) { aborted = 1; break; }
                 pthread_mutex_lock(&sh->mu);
                 int changed = (sh->cfg_gen != gen);
                 pthread_mutex_unlock(&sh->mu);
                 if (changed) { aborted = 1; break; }
 
-                int tune_mhz = (int)(tune_f + 0.5f);
                 uint64_t tt = now_us();
                 radio_gain(init_g);
                 if (radio_tune(tune_mhz) != 0) continue;
+                uint32_t step_pwr[4] = {0, 0, 0, 0};
+                int pwr_ok = (radio_read_pwr(step_pwr) == 0);
                 if (radio_start_chunk(RADIO_ALL, SDR_IQ_FLAGS, SDR_SWEEP_CHUNK) != 0) continue;
                 float ms_tune = (float)(now_us() - tt) * 1e-3f;
                 cap.tuned_gain_db = init_g;
 
-                int clipped = 0, used_gain = 0;
+                int clipped = 0, used_gain = init_g;
                 if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
                                            win_dbm, &clipped, &used_gain) == 0) {
                     if (clipped) any_clip = 1;
@@ -350,6 +413,11 @@ static void *rf_thread_fn(void *arg)
                 if (sh->cfg_gen == gen) {
                     memcpy(sh->live_dbm, local_live, sizeof local_live);
                     memcpy(sh->ant_dbm, cap.last_ant_dbm, sizeof sh->ant_dbm);
+                    if (pwr_ok) {
+                        memcpy(sh->hw_pwr, step_pwr, sizeof sh->hw_pwr);
+                        sh->hw_pwr_valid = 1;
+                        sh->hw_gain_db   = used_gain;
+                    }
                     sh->any_clip   = any_clip;
                     sh->sweep_frac = frac;
                     sh->frames_ok  = cap.frames_ok;
@@ -565,8 +633,11 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
                  sdr_mode_label(ui->mode), sdr_gain_label(ui->gain),
                  sdr_overlay_label(ui->overlay), ui->ref_frozen ? "ON" : "OFF", ui->ant_mode);
     } else {
-        snprintf(bot, sizeof bot, "CUR %.2f MHZ | %.0f - %.0f MHZ | UP/DN ZOOM | OK MENU | BACK EXIT",
-                 ui->cursor_mhz, ui->win_lo_mhz, ui->win_hi_mhz);
+        snprintf(bot, sizeof bot, "CUR %.1f | CLN %s | FLR %.0f | %.0f-%.0f | UP/DN ZOOM | OK MENU",
+                 ui->cursor_mhz,
+                 (bench->clean_ch_name && bench->clean_ch_name[0]) ? bench->clean_ch_name : "--",
+                 bench->noise_floor_dbm,
+                 ui->win_lo_mhz, ui->win_hi_mhz);
     }
     draw_text(px, 24, 1038, bot, 3, 0xffd0e8ffu);
 
@@ -681,6 +752,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         }
 
         float ant_dbm[4];
+        uint32_t hw_pwr[4];
+        int hw_pwr_valid = 0, hw_gain_db = 0;
         int any_clip = 0;
         uint32_t seq = 0;
 #ifndef TG_HOST
@@ -702,8 +775,11 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         }
         memcpy(live_dbm, sh.live_dbm, sizeof live_dbm);
         memcpy(ant_dbm, sh.ant_dbm, sizeof ant_dbm);
-        any_clip   = sh.any_clip;
-        seq        = sh.sweep_seq;
+        memcpy(hw_pwr, sh.hw_pwr, sizeof hw_pwr);
+        hw_pwr_valid = sh.hw_pwr_valid;
+        hw_gain_db   = sh.hw_gain_db;
+        any_clip     = sh.any_clip;
+        seq          = sh.sweep_seq;
 #ifndef TG_HOST
         sweep_frac = sh.sweep_frac;
         f_ok       = sh.frames_ok;
@@ -732,7 +808,11 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
                           ui.win_lo_mhz, ui.win_hi_mhz, ui.overlay, any_clip, &bench);
 
-        sdr_df_update_ants(&df, ant_dbm);
+        if (hw_pwr_valid) {
+            sdr_df_update_hw_pwr(&df, hw_pwr, hw_gain_db);
+        } else {
+            sdr_df_update_ants(&df, ant_dbm);
+        }
         if (ui.mode == SDR_MODE_DF) {
             float hdg = sdr_df_heading_deg(&df, raw_yaw_deg);
             sdr_df_update_polar(&df, hdg, bench.peak_dbm);
