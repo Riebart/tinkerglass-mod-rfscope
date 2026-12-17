@@ -78,19 +78,6 @@ static int bulk(int ep, void *data, unsigned len, unsigned ms) {
     return ioctl(R.fd, USBDEVFS_BULK, &b);
 }
 
-/* USBDEVFS_BULK rejects len > 16384 with EINVAL on Linux, so chunk transfers to <= 16384 bytes. */
-static int bulk_exact(int ep, void *data, unsigned len, unsigned ms) {
-    uint8_t *p = data;
-    while (len) {
-        unsigned c = len > 16384u ? 16384u : len;
-        int n = bulk(ep, p, c, ms);
-        if (n <= 0) return -1;
-        p += (unsigned)n;
-        len -= (unsigned)n;
-    }
-    return 0;
-}
-
 static int command(uint32_t cmd, uint32_t a0, uint32_t *status) {
     req_t q = { MAGIC, cmd, { a0, 0, 0, 0 } };
     rsp_t r;
@@ -248,34 +235,6 @@ int radio_tune(int mhz) {
         if (st == 0) return 0;
     }
     return -1;
-}
-
-int radio_grab(int antennas, uint32_t flags, radio_frame_t *out) {
-    if (R.fd < 0 || R.running || !out) return -1;
-    const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
-    const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
-    const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    /* 1024 samples of IQ8X4 = 8216 bytes (fits in a single USBDEVFS_BULK transfer & matches Welch FFT). */
-    const uint32_t n_req = four ? 1024u : 2048u;
-    req_t q = { MAGIC, CMD_IQ_STREAM_PACKED, { 2u, (uint32_t)antennas, n_req, flags & ~IQP_F_KEEP } };
-    if (bulk(R.ep_out, &q, sizeof q, 500) != (int)sizeof q) return -1;
-
-    rsp_t r;
-    if (bulk_exact(R.ep_in, &r, sizeof r, 500) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
-    const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
-    const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
-                            f == IQP_FMT_IQ8_MRC4 ? n * 2u + IQP_IQ8_MRC4_PRELUDE : n) + hdr;
-    if (bytes > RADIO_FRAME_MAX) return -1;
-
-    for (unsigned i = 0; i < 2u; i++) {
-        if (bulk_exact(R.ep_in, out->u.bytes, bytes, 500) < 0) return -1;
-    }
-    struct iqp_stats st;
-    if (bulk_exact(R.ep_in, &st, sizeof st, 500) < 0 || st.magic != IQP_STATS_MAGIC) return -1;
-    if (out->u.h.magic != IQP_MAGIC) return -1;
-    out->t_us = now_us();
-    out->gain = R.gain_now;
-    return 0;
 }
 
 /* ---- the stream ---- */
@@ -540,12 +499,13 @@ static void *reader(void *arg) {
     return NULL;
 }
 
-int radio_start(int antennas, uint32_t flags) {
+int radio_start_chunk(int antennas, uint32_t flags, uint32_t chunk_frames) {
+    if (chunk_frames == 0 || chunk_frames > CHUNK) chunk_frames = CHUNK;
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
     R.urb = four ? RADIO_FRAME_MAX : raw || cp ? RADIO_FRAME_2 : RADIO_FRAME;
-    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,
+    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { chunk_frames, (uint32_t)antennas,
         four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
         raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr, flags | IQP_F_KEEP } };
     __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.carry = 0;
@@ -555,6 +515,10 @@ int radio_start(int antennas, uint32_t flags) {
     if (pthread_create(&R.th, NULL, reader, NULL) != 0) return -1;
     R.running = 1;
     return 0;
+}
+
+int radio_start(int antennas, uint32_t flags) {
+    return radio_start_chunk(antennas, flags, CHUNK);
 }
 
 radio_frame_t *radio_next(int ms) {

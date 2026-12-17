@@ -41,8 +41,8 @@ int  radio_ready(void);                 /* the hook, and the firmware's tables a
 int  radio_tune(int mhz);               /* only while not streaming */
 #define RADIO_ALL       0x0f            /* the radio sends the best antenna, millisecond by millisecond (IQP_FMT_ANT) */
 int  radio_start(int antennas, uint32_t flags);     /* RADIO_ALL, or 1, 2, 4 or 8 for one of them */
-/* Synchronous 2-frame single-shot capture for fast sweeping (no reader thread, no 64-frame drain). */
-int  radio_grab(int antennas, uint32_t flags, radio_frame_t *out);
+/* Same as radio_start(), with a custom frames-per-chunk count (e.g. 4 for fast sweep stop). */
+int  radio_start_chunk(int antennas, uint32_t flags, uint32_t chunk_frames);
 /* Receive gain in dB on the radio's own scale. While streaming a change costs no samples (a few lines); at 20 MHz about
  * one in 500-1000 stalls the radio, which then restarts (radio.c) */
 #define RADIO_GAIN_MIN  (-40)
