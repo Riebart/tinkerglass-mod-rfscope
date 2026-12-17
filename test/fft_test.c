@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/* Host unit tests for src/fft.c: 256-pt Hann FFT, Welch averaging, gain/up_bits scaling, and slicing. */
+/* Host unit tests for src/fft.c: 1024-pt Hann FFT, Welch averaging, gain/up_bits scaling, and slicing. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,34 +34,34 @@ int main(void)
     sdr_fft_t fft;
     sdr_fft_init(&fft);
 
-    const size_t N = 1024;
-    int8_t iq[2 * 1024];
+    const size_t N = 3966; /* exact Sparrow2 IQ8X4 frame sample count */
+    int8_t iq[2 * 3966];
     float dbm[SDR_FFT_N];
 
-    /* 1. Positive baseband tone at +2.40 MHz -> exact bin 128 + 40 = 168 */
+    /* 1. Positive baseband tone at +2.40 MHz -> exact bin 512 + 160 = 672 */
     gen_tone(iq, N, +2400000.0, 100.0);
     int segs = sdr_fft_welch_iq8(&fft, iq, N, dbm, 10, 0);
-    CHECK(segs == 7);
+    CHECK(segs == 6);
     int pk = argmax(dbm, SDR_FFT_N);
-    CHECK(pk == 168);
-    CHECK(dbm[pk] - dbm[128] > 30.0f); /* strong suppression away from tone */
+    CHECK(pk == 672);
+    CHECK(dbm[pk] - dbm[512] > 30.0f); /* strong suppression away from tone */
 
-    /* 2. Negative baseband tone at -3.00 MHz -> exact bin 128 - 50 = 78 */
+    /* 2. Negative baseband tone at -3.00 MHz -> exact bin 512 - 200 = 312 */
     gen_tone(iq, N, -3000000.0, 100.0);
-    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm, 10, 0) == 7);
-    CHECK(argmax(dbm, SDR_FFT_N) == 78);
+    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm, 10, 0) == 6);
+    CHECK(argmax(dbm, SDR_FFT_N) == 312);
 
     /* 3. Gain & up_bits calibration: +30 dB higher gain -> -30 dB lower estimated RF dBm */
     float dbm_lo[SDR_FFT_N], dbm_hi[SDR_FFT_N], dbm_up[SDR_FFT_N];
-    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_lo, -20, 0) == 7);
-    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_hi, +10, 0) == 7);
-    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_up, +10, 2) == 7);
-    CHECK(fabsf((dbm_lo[78] - dbm_hi[78]) - 30.0f) < 0.05f);
-    CHECK(fabsf((dbm_hi[78] - dbm_up[78]) - 12.04f) < 0.05f);
+    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_lo, -20, 0) == 6);
+    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_hi, +10, 0) == 6);
+    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm_up, +10, 2) == 6);
+    CHECK(fabsf((dbm_lo[312] - dbm_hi[312]) - 30.0f) < 0.05f);
+    CHECK(fabsf((dbm_hi[312] - dbm_up[312]) - 12.04f) < 0.05f);
 
     /* 4. Slice aggregation: +2.25 MHz tone in 8.0 MHz / 16 slices (0.5 MHz each) -> slice 12 */
     gen_tone(iq, N, +2250000.0, 100.0);
-    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm, 10, 0) == 7);
+    CHECK(sdr_fft_welch_iq8(&fft, iq, N, dbm, 10, 0) == 6);
     float slices[16];
     sdr_fft_bin_slices(dbm, slices, 16, 8.0f);
     int spk = argmax(slices, 16);

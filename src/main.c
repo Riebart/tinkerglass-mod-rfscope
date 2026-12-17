@@ -5,8 +5,9 @@
  *       * UI + Input thread (main): runs at ~60 Hz on tg_ui_key(16), handles joystick/OK/BACK,
  *         IMU yaw, spectrum/waterfall rendering, and pushes UI config changes via sdr_shared_t.
  *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start_chunk/stop/close,
- *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), runs Welch
- *         FFT + 4-ant power, and publishes live_dbm + hw_pwr + sweep progress to UI thread.
+ *         runs hardware RXDFE0..3 Auto-AGC in Live mode, streams RADIO_ALL (IQ8X4), runs 1024-pt
+ *         Welch FFT over all 3966 frame samples with full-frame DC removal, and publishes live_dbm
+ *         + hw_pwr + sweep progress to UI thread.
  *   - Sweep passband: 8 MHz step with ±4.5 MHz flat passband (1 MHz overlap inside bw=4 LPF)
  *     to eliminate inter-window stopband gaps.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
@@ -148,20 +149,36 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
     const uint8_t fmt = f->u.h.fmt & IQP_FMT_MASK;
 
     if (fmt == IQP_FMT_IQ8X4) {
-        static int8_t iq_buf[SDR_FFT_N * 2 * 4];
+        static int8_t iq_buf[4096 * 2];
         size_t n_samp = f->u.h.n;
-        if (n_samp > SDR_FFT_N * 4u) n_samp = SDR_FFT_N * 4u;
+        if (n_samp > 4096u) n_samp = 4096u;
         int ant = ctx->ant_idx & 3;
         const int8_t *src = (const int8_t *)payload;
         double sum_p[4] = { 0.0, 0.0, 0.0, 0.0 };
+        int32_t dc_i = 0, dc_q = 0;
         for (size_t i = 0; i < n_samp; i++) {
             for (int a = 0; a < 4; a++) {
                 int ii = src[8 * i + 2 * a];
                 int qq = src[8 * i + 2 * a + 1];
                 sum_p[a] += (double)(ii * ii + qq * qq);
             }
-            iq_buf[2 * i]     = src[8 * i + 2 * ant];
-            iq_buf[2 * i + 1] = src[8 * i + 2 * ant + 1];
+            int ai = src[8 * i + 2 * ant];
+            int aq = src[8 * i + 2 * ant + 1];
+            dc_i += ai;
+            dc_q += aq;
+            iq_buf[2 * i]     = (int8_t)ai;
+            iq_buf[2 * i + 1] = (int8_t)aq;
+        }
+        /* Full-frame DC offset removal across all ~3966 samples before Welch FFT. */
+        int mean_i = (n_samp > 0) ? (int)(dc_i / (int32_t)n_samp) : 0;
+        int mean_q = (n_samp > 0) ? (int)(dc_q / (int32_t)n_samp) : 0;
+        if (mean_i != 0 || mean_q != 0) {
+            for (size_t i = 0; i < n_samp; i++) {
+                int vi = (int)iq_buf[2 * i] - mean_i;
+                int vq = (int)iq_buf[2 * i + 1] - mean_q;
+                iq_buf[2 * i]     = (int8_t)(vi < -128 ? -128 : vi > 127 ? 127 : vi);
+                iq_buf[2 * i + 1] = (int8_t)(vq < -128 ? -128 : vq > 127 ? 127 : vq);
+            }
         }
         for (int a = 0; a < 4; a++) {
             double avg = sum_p[a] / (double)n_samp;
@@ -179,7 +196,7 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
         }
         const int8_t *iq = (const int8_t *)(payload + IQP_IQ8_MRC4_PRELUDE);
         size_t n_samp = (size_t)f->u.h.n;
-        if (n_samp > 2048u) n_samp = 2048u;
+        if (n_samp > 4096u) n_samp = 4096u;
         sdr_fft_welch_iq8(&ctx->fft, iq, n_samp, out_dbm, gain_db, up_bits);
     } else {
         float pk = f->u.h.peak > 0 ? (float)f->u.h.peak : 1.0f;

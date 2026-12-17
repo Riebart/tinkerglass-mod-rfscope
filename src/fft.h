@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * fft.h — 256-point windowed (Hann) radix-2 complex FFT and Welch power-spectrum
+ * fft.h — 1024-point windowed (Hann) radix-2 complex FFT and Welch power-spectrum
  * estimator for 15.36 MSPS 8-bit complex I/Q streams (IQP_FMT_IQ8_MRC4 / IQ8X4).
  */
 #ifndef SDR_FFT_H
@@ -9,10 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SDR_FFT_N          256
-#define SDR_FFT_LOG2_N     8
+#define SDR_FFT_N          1024
+#define SDR_FFT_LOG2_N     10
 #define SDR_SAMPLE_RATE_HZ 15360000u
-#define SDR_FFT_BIN_HZ     (SDR_SAMPLE_RATE_HZ / SDR_FFT_N) /* 60,000 Hz per bin */
+#define SDR_FFT_BIN_HZ     (SDR_SAMPLE_RATE_HZ / SDR_FFT_N) /* 15,000 Hz per bin */
 #define SDR_DBM_FLOOR      (-120.0f)
 #define SDR_DBM_REF_OFFSET 30.0f /* matches analog's level_to_dbm() full-scale reference */
 
@@ -27,7 +27,7 @@ typedef struct {
 void sdr_fft_init(sdr_fft_t *f);
 
 /* Compute one FFT-shifted linear power spectrum from SDR_FFT_N interleaved [I, Q] int8 samples.
- * Output bin 0 = -7.68 MHz, bin 128 = DC (0 Hz), bin 255 = +7.62 MHz.
+ * Output bin 0 = -7.68 MHz, bin 512 = DC (0 Hz), bin 1023 = +7.665 MHz.
  * Full-scale complex sinusoid (amplitude 127) yields ~1.0 at its peak bin. */
 void sdr_fft_compute(const sdr_fft_t *f, const int8_t *iq, float out_pwr[SDR_FFT_N]);
 
