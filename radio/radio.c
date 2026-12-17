@@ -78,10 +78,12 @@ static int bulk(int ep, void *data, unsigned len, unsigned ms) {
     return ioctl(R.fd, USBDEVFS_BULK, &b);
 }
 
+/* USBDEVFS_BULK rejects len > 16384 with EINVAL on Linux, so chunk transfers to <= 16384 bytes. */
 static int bulk_exact(int ep, void *data, unsigned len, unsigned ms) {
     uint8_t *p = data;
     while (len) {
-        int n = bulk(ep, p, len, ms);
+        unsigned c = len > 16384u ? 16384u : len;
+        int n = bulk(ep, p, c, ms);
         if (n <= 0) return -1;
         p += (unsigned)n;
         len -= (unsigned)n;
@@ -116,7 +118,6 @@ static int read_word(uint32_t addr, uint32_t *v) {
     return 0;
 }
 
-/* The bulk endpoints of interface 10, from the descriptors usbfs returns */
 static int endpoints(void) {
     uint8_t d[4096];
     ssize_t n = pread(R.fd, d, sizeof d, 0);
@@ -238,7 +239,6 @@ int radio_open(void) {
 int radio_tune(int mhz) {
     uint32_t st = 1;
     if (mhz < 5470 || mhz > 5969) return -1;
-    /* Skip the 19-word USB gain write when gain has not changed since the last tune. */
     if (R.gain_ok && R.gain_want != R.gain_now) {
         if (gain_set_idle(R.gain_want) < 0) return -1;
         R.gain_now = R.gain_want;
@@ -254,13 +254,9 @@ int radio_grab(int antennas, uint32_t flags, radio_frame_t *out) {
     if (R.fd < 0 || R.running || !out) return -1;
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
-    const int raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    const uint32_t n_req = four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u :
-                           cp   ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
-                           raw  ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u :
-                                  RADIO_FRAME - hdr;
-    /* Request 2 frames with IQP_F_KEEP cleared so the hook stops itself automatically. */
+    /* 1024 samples of IQ8X4 = 8216 bytes (fits in a single USBDEVFS_BULK transfer & matches Welch FFT). */
+    const uint32_t n_req = four ? 1024u : 2048u;
     req_t q = { MAGIC, CMD_IQ_STREAM_PACKED, { 2u, (uint32_t)antennas, n_req, flags & ~IQP_F_KEEP } };
     if (bulk(R.ep_out, &q, sizeof q, 500) != (int)sizeof q) return -1;
 
