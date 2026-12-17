@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * main.c — On-device entry point for tinkerglass-mod-sdr (riebart_sdr).
- * Closes all pre-device gaps:
- *   1. True complex 8-bit I/Q capture (IQP_F_FOUR | IQP_F_CP_OFFLOAD -> IQP_FMT_IQ8_MRC4)
- *      with 16-byte prelude parsing (up_bits + 4-antenna power bars).
- *   2. Full-screen 1920x1080 tg_ui canvas rendering (spectrum + scrolling waterfall +
- *      cursor + overload indicator) and 5-way joystick polling (including clean BACK exit).
- *   3. core.hub 100 Hz IMU yaw subscription for DF mode & Zero Heading.
+ * Audited against tinkerglass-org/tinkerglass-mod-analog (view/service.c, view/scan.c):
+ *   - Uses IQP_F_FOUR | IQP_F_CP_OFFLOAD (IQP_FMT_IQ8_MRC4) with 16-byte prelude parsing.
+ *   - Uses radio_gain_again() + 300 ms radio_next() timeout + settling frame skip after
+ *     retune/gain change (matching scan.c LEVEL_SKIP discipline).
+ *   - Keeps stream open in SDR_SPAN_LIVE (zero-retune) and cleanly stops before retune/exit.
+ *   - Full-screen 1920x1080 tg_ui rendering, 5-way joystick exit, and core.hub 100 Hz IMU.
  */
 #include <math.h>
 #include <stdio.h>
@@ -30,8 +30,10 @@
 #include "ui_state.h"
 #include "waterfall.h"
 
-#define SDR_DISP_BINS 512
-#define SDR_IQ_FLAGS  (RADIO_FLAGS | IQP_F_FOUR | IQP_F_CP_OFFLOAD)
+#define SDR_DISP_BINS     512
+#define SDR_IQ_FLAGS      (RADIO_FLAGS | IQP_F_FOUR | IQP_F_CP_OFFLOAD)
+#define SDR_SETTLE_FRAMES 4
+#define SDR_FRAME_TMO_MS  300
 
 typedef struct {
     int       ant_mask;
@@ -58,13 +60,16 @@ static int find_hook(char *out, size_t n)
 static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
 {
     capture_ctx_t *ctx = (capture_ctx_t *)vctx;
-    radio_gain(gain_db);
+    radio_gain_again(gain_db);
 
     radio_frame_t *f = NULL;
-    for (int tries = 0; tries < 4; tries++) {
-        f = radio_next(80);
+    int settled = 0;
+    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 4; tries++) {
+        f = radio_next(SDR_FRAME_TMO_MS);
         if (!f) return -1;
-        if (f->gain == gain_db || tries == 3) break;
+        if (f->u.h.n > 0 && f->gain == gain_db) {
+            if (++settled >= SDR_SETTLE_FRAMES) break;
+        }
         radio_done();
         f = NULL;
     }
@@ -102,6 +107,20 @@ static void reset_trace(float *buf, int n, float val)
     for (int i = 0; i < n; i++) buf[i] = val;
 }
 
+static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
+                               float win_lo, float win_hi, float span_mhz,
+                               float live_dbm[SDR_DISP_BINS])
+{
+    for (int b = 0; b < SDR_FFT_N; b++) {
+        float bin_f = center_f - 5.0f + ((float)b / (float)(SDR_FFT_N - 1)) * 10.0f;
+        if (bin_f < win_lo || bin_f > win_hi) continue;
+        int idx = (int)(((bin_f - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1));
+        if (idx < 0) idx = 0;
+        if (idx >= SDR_DISP_BINS) idx = SDR_DISP_BINS - 1;
+        if (win_dbm[b] > live_dbm[idx]) live_dbm[idx] = win_dbm[b];
+    }
+}
+
 #ifndef TG_HOST
 static sdr_key_t map_tg_key(int k)
 {
@@ -119,21 +138,18 @@ static sdr_key_t map_tg_key(int k)
 
 static void draw_cursor_and_bars(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench)
 {
-    /* Top status strip: red when ADC overloaded, dark slate otherwise */
     uint32_t top_col = bench->overload ? 0xffc02020u : 0xff101a24u;
     for (int y = 0; y < 80; y++) {
         uint32_t *row = px + (size_t)y * TG_UI_W;
         for (int x = 0; x < TG_UI_W; x++) row[x] = top_col;
     }
 
-    /* Bottom status / quick-bar strip */
     uint32_t bot_col = ui->qb_open ? 0xff1b3348u : 0xff101a24u;
     for (int y = 1020; y < TG_UI_H; y++) {
         uint32_t *row = px + (size_t)y * TG_UI_W;
         for (int x = 0; x < TG_UI_W; x++) row[x] = bot_col;
     }
 
-    /* Vertical cursor crosshair across spectrum + waterfall */
     float span = ui->win_hi_mhz - ui->win_lo_mhz;
     if (span > 0.0f) {
         int cx = (int)(((ui->cursor_mhz - ui->win_lo_mhz) / span) * (float)(TG_UI_W - 1));
@@ -206,10 +222,13 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     cap.ant_mask = RADIO_ALL;
     sdr_fft_init(&cap.fft);
 
+    int streaming_live = 0;
+    int live_mhz = 0;
+    int live_ant = 0;
     int quit = 0;
+
     while (!*stop && !quit) {
 #ifndef TG_HOST
-        /* Poll 100 Hz IMU from core.hub */
         if (g_hub >= 0) {
             tg_hub_msg m;
             while (tg_hub_recv(g_hub, &m, 0) > 0) {
@@ -220,7 +239,6 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 }
             }
         }
-        /* Poll 5-way joystick without blocking */
         for (;;) {
             int tk = tg_ui_key(g_ui, 0);
             if (tk == 0) break;
@@ -245,25 +263,40 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 
         reset_trace(live_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
-        for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
-            if (radio_tune((int)(f + 0.5f)) != 0) continue;
-            if (radio_start(cap.ant_mask, SDR_IQ_FLAGS) != 0) continue;
-
-            int clipped = 0, used_gain = 0;
-            if (sdr_hdr_capture_window(ui.gain, sparrow_capture_cb, &cap,
-                                       win_dbm, &clipped, &used_gain) == 0) {
-                if (clipped) any_clip = 1;
-                for (int b = 0; b < SDR_FFT_N; b++) {
-                    float bin_f = f - 5.0f + ((float)b / (float)(SDR_FFT_N - 1)) * 10.0f;
-                    if (bin_f < ui.win_lo_mhz || bin_f > ui.win_hi_mhz) continue;
-                    int idx = (int)(((bin_f - ui.win_lo_mhz) / span_mhz) * (float)(SDR_DISP_BINS - 1));
-                    if (idx < 0) idx = 0;
-                    if (idx >= SDR_DISP_BINS) idx = SDR_DISP_BINS - 1;
-                    if (win_dbm[b] > live_dbm[idx]) live_dbm[idx] = win_dbm[b];
+        if (ui.span == SDR_SPAN_LIVE) {
+            int target_mhz = (int)(ui.center_mhz + 0.5f);
+            if (!streaming_live || live_mhz != target_mhz || live_ant != cap.ant_mask) {
+                if (streaming_live) { radio_stop(); streaming_live = 0; }
+                if (radio_tune(target_mhz) == 0 && radio_start(cap.ant_mask, SDR_IQ_FLAGS) == 0) {
+                    streaming_live = 1;
+                    live_mhz = target_mhz;
+                    live_ant = cap.ant_mask;
                 }
             }
-            radio_stop();
-            if (ui.span == SDR_SPAN_LIVE) break;
+            if (streaming_live) {
+                int clipped = 0, used_gain = 0;
+                if (sdr_hdr_capture_window(ui.gain, sparrow_capture_cb, &cap,
+                                           win_dbm, &clipped, &used_gain) == 0) {
+                    if (clipped) any_clip = 1;
+                    map_window_to_disp((float)live_mhz, win_dbm,
+                                       ui.win_lo_mhz, ui.win_hi_mhz, span_mhz, live_dbm);
+                }
+            }
+        } else {
+            if (streaming_live) { radio_stop(); streaming_live = 0; }
+            for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
+                if (radio_tune((int)(f + 0.5f)) != 0) continue;
+                if (radio_start(cap.ant_mask, SDR_IQ_FLAGS) != 0) continue;
+
+                int clipped = 0, used_gain = 0;
+                if (sdr_hdr_capture_window(ui.gain, sparrow_capture_cb, &cap,
+                                           win_dbm, &clipped, &used_gain) == 0) {
+                    if (clipped) any_clip = 1;
+                    map_window_to_disp(f, win_dbm,
+                                       ui.win_lo_mhz, ui.win_hi_mhz, span_mhz, live_dbm);
+                }
+                radio_stop();
+            }
         }
 
         for (int i = 0; i < SDR_DISP_BINS; i++) {
@@ -297,6 +330,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 #endif
     }
 
+    if (streaming_live) radio_stop();
     sdr_wf_free(&wf);
     radio_close();
 #ifndef TG_HOST
