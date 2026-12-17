@@ -138,10 +138,18 @@ static int attach(int quiet) {
     if (path[0] && (R.fd = open(path, O_RDWR | O_CLOEXEC)) < 0) why = strerror(errno);
     if (R.fd >= 0) {
         unsigned iface = IFACE;
-        if (endpoints() < 0 || ioctl(R.fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) why = "its interface is taken";
-        else if (command(CMD_PING, 0, &proto) < 0) why = "the receive hook does not answer";
-        else if (proto != IQP_PROTO) why = "the receive hook is another version's";
-        else return 0;
+        if (endpoints() < 0 || ioctl(R.fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
+            why = "its interface is taken";
+        } else {
+            /* Drain any stale USB IN packets left in the endpoint FIFO from a prior session. */
+            uint8_t drain[1024];
+            for (int i = 0; i < 4; i++) {
+                if (bulk(R.ep_in, drain, sizeof drain, 50) <= 0) break;
+            }
+            if (command(CMD_PING, 0, &proto) < 0) why = "the receive hook does not answer";
+            else if (proto != IQP_PROTO) why = "the receive hook is another version's";
+            else return 0;
+        }
         close(R.fd);
         R.fd = -1;
     }
@@ -232,7 +240,11 @@ int radio_tune(int mhz) {
     }
     for (int i = 0; i < 5; i++) {
         if (command(CMD_TUNE, 2284u + (uint32_t)(mhz - 5470), &st) < 0) return -1;
-        if (st == 0) return 0;
+        if (st == 0) {
+            /* L1C_RF_CUR_NF updates 15-30 ms before the RFIC PLL/VGA unmutes; wait 35 ms. */
+            usleep(35000);
+            return 0;
+        }
     }
     return -1;
 }

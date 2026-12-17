@@ -7,10 +7,11 @@
  *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start_chunk/stop/close,
  *         streams RADIO_ALL (IQ8X4), runs Welch FFT + 4-ant RMS power, and publishes live_dbm
  *         + sweep progress + perf timings back to the UI thread.
- *   - Fast sweep path: uses proven async URB stream with chunk_frames=4 (~2.1 ms per chunk)
- *     so radio_stop() drains in ~10 ms instead of 43 ms, and skips redundant gain writes.
- *   - Gap-free spectrum stitching: 10 MHz step with ±5.5 MHz overlap, updating only bins
- *     that receive FFT data (no boundary pre-wipe) and 3 settle frames per tune step.
+ *   - Phase 1 RF accuracy & sweep speed:
+ *       * Exact Band 4 physical LO raster: f_MHz = tune_mhz + 0.5 MHz.
+ *       * 35 ms post-CMD_TUNE RFIC unmute settle in radio_tune() (eliminates muted windows).
+ *       * 12 MHz step with ±6.5 MHz overlap (41 steps, alias-free at 15.36 MSPS) and non-wiping
+ *         slice_max[] stitching.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
  */
 #include <math.h>
@@ -42,11 +43,12 @@
 
 #define SDR_DISP_BINS      512
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
-#define SDR_SETTLE_FRAMES  3
+#define SDR_SETTLE_FRAMES  1
 #define SDR_FRAME_TMO_MS   120
-#define SDR_SWEEP_STEP_MHZ 10.0f
-#define SDR_SWEEP_HALF_MHZ 5.5f
+#define SDR_SWEEP_STEP_MHZ 12.0f
+#define SDR_SWEEP_HALF_MHZ 6.5f
 #define SDR_SWEEP_CHUNK    4u
+#define SDR_LO_OFFSET_MHZ  0.5f
 
 typedef struct {
     int       ant_idx;
@@ -192,10 +194,6 @@ static void reset_trace(float *buf, int n, float val)
     for (int i = 0; i < n; i++) buf[i] = val;
 }
 
-/*
- * Project one FFT window onto live_dbm[] without pre-wiping boundary bins:
- * only display bins that actually receive at least one FFT bin are updated.
- */
 static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
                                float win_lo, float win_hi, float span_mhz,
                                float half_bw_mhz, float live_dbm[SDR_DISP_BINS])
@@ -290,8 +288,8 @@ static void *rf_thread_fn(void *arg)
                 if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
                                            win_dbm, &clipped, &used_gain) == 0) {
                     if (clipped) any_clip = 1;
-                    map_window_to_disp((float)live_mhz, win_dbm, win_lo, win_hi, span_mhz,
-                                       SDR_SWEEP_HALF_MHZ, local_live);
+                    map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
+                                       span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
                 }
             }
             float ms_swp = (float)(now_us() - t_swp0) * 1e-3f;
@@ -339,8 +337,8 @@ static void *rf_thread_fn(void *arg)
                 if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
                                            win_dbm, &clipped, &used_gain) == 0) {
                     if (clipped) any_clip = 1;
-                    map_window_to_disp(tune_f, win_dbm, win_lo, win_hi, span_mhz,
-                                       SDR_SWEEP_HALF_MHZ, local_live);
+                    map_window_to_disp((float)tune_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
+                                       span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
                 }
                 uint64_t ts0 = now_us();
                 radio_stop();
