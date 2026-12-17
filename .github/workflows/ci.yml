@@ -45,7 +45,7 @@ jobs:
             const fs = require("fs");
             const p = "mod/mod.json";
             const m = JSON.parse(fs.readFileSync(p, "utf8"));
-            m.build.bins.sdr.cflags = [...(m.build.bins.sdr.cflags || []), "-DSDR_DEBUG_PERF"];
+            m.build.bins.rfscope.cflags = [...(m.build.bins.rfscope.cflags || []), "-DSDR_DEBUG_PERF"];
             fs.writeFileSync(p, JSON.stringify(m, null, 2));
           '
       - run: ./tg dev pack --dir=../mod
