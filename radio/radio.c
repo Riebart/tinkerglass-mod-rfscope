@@ -141,7 +141,6 @@ static int attach(int quiet) {
         if (endpoints() < 0 || ioctl(R.fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
             why = "its interface is taken";
         } else {
-            /* Drain any stale USB IN packets left in the endpoint FIFO from a prior session. */
             uint8_t drain[1024];
             for (int i = 0; i < 4; i++) {
                 if (bulk(R.ep_in, drain, sizeof drain, 50) <= 0) break;
@@ -241,12 +240,22 @@ int radio_tune(int mhz) {
     for (int i = 0; i < 5; i++) {
         if (command(CMD_TUNE, 2284u + (uint32_t)(mhz - 5470), &st) < 0) return -1;
         if (st == 0) {
-            /* L1C_RF_CUR_NF updates 15-30 ms before the RFIC PLL/VGA unmutes; wait 35 ms. */
             usleep(35000);
             return 0;
         }
     }
     return -1;
+}
+
+#define RXDFE_PWR_BASE 0x52041038u
+int radio_read_pwr(uint32_t pwr[4]) {
+    if (R.fd < 0 || R.running || !pwr) return -1;
+    for (unsigned c = 0; c < 4u; c++) {
+        uint32_t v = 0;
+        if (read_word(RXDFE_PWR_BASE + c * 0x1000u, &v) < 0) return -1;
+        pwr[c] = v & 0x00ffffffu;
+    }
+    return 0;
 }
 
 /* ---- the stream ---- */

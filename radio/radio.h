@@ -39,6 +39,8 @@ int  radio_hooked(void);                /* only looks */
 int  radio_park(int wait_ms, const volatile int *stop);     /* just after its start: its search away from O4's channels */
 int  radio_ready(void);                 /* the hook, and the firmware's tables are filled in */
 int  radio_tune(int mhz);               /* only while not streaming */
+/* Read 24-bit hardware RXDFE0..3 power meters (0x52041038 + c*0x1000). Only while not streaming. */
+int  radio_read_pwr(uint32_t pwr[4]);
 #define RADIO_ALL       0x0f            /* the radio sends the best antenna, millisecond by millisecond (IQP_FMT_ANT) */
 int  radio_start(int antennas, uint32_t flags);     /* RADIO_ALL, or 1, 2, 4 or 8 for one of them */
 /* Same as radio_start(), with a custom frames-per-chunk count (e.g. 4 for fast sweep stop). */

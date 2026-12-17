@@ -70,6 +70,56 @@ void sdr_df_update_ants(sdr_df_t *df, const float ant_dbm[4])
     df->ant_spread_db = mx - mn;
 }
 
+uint32_t sdr_df_pick_bank(const uint32_t raw_pwr[4],
+                          uint32_t cur_pair,
+                          uint32_t ticks_since_switch)
+{
+    if (!raw_pwr) return 0x0cu;
+    uint32_t sc[4];
+    for (int c = 0; c < 4; c++) {
+        uint32_t p = raw_pwr[c] & 0x00ffffffu;
+        if (p >= 0x00300000u) p >>= 4; /* Penalize saturated / clipping chain */
+        sc[c] = p;
+    }
+    uint32_t sum01 = sc[0] + sc[1];
+    uint32_t sum23 = sc[2] + sc[3];
+    uint32_t best_mask = (sum01 > sum23) ? 0x03u : 0x0cu;
+    uint32_t best_sum  = (sum01 > sum23) ? sum01 : sum23;
+    if (cur_pair != 0x03u && cur_pair != 0x0cu) return best_mask;
+    if (ticks_since_switch < 20u) return cur_pair;
+
+    uint32_t cur_sum = (cur_pair == 0x03u) ? sum01 : sum23;
+    if (best_mask != cur_pair && best_sum > (cur_sum + (cur_sum >> 2) + (cur_sum >> 3))) {
+        return best_mask;
+    }
+    return cur_pair;
+}
+
+void sdr_df_update_hw_pwr(sdr_df_t *df, const uint32_t raw_pwr[4], int active_gain_db)
+{
+    if (!df || !raw_pwr) return;
+    float dbm[4];
+    uint32_t best_sc = 0;
+    int best = 0;
+    float mx = -95.0f, mn = -10.0f;
+
+    for (int c = 0; c < 4; c++) {
+        uint32_t p = raw_pwr[c] & 0x00ffffffu;
+        float v = (p > 0u) ? (float)(10.0 * log10((double)p) - (double)active_gain_db - 98.0) : -95.0f;
+        if (v < -95.0f) v = -95.0f;
+        if (v > -10.0f) v = -10.0f;
+        dbm[c] = v;
+        df->ant_dbm[c] = v;
+        if (v > mx) mx = v;
+        if (v < mn) mn = v;
+
+        uint32_t sc = (p >= 0x00300000u) ? (p >> 4) : p;
+        if (c == 0 || sc > best_sc) { best_sc = sc; best = c; }
+    }
+    df->strongest_ant = best;
+    df->ant_spread_db = mx - mn;
+}
+
 void sdr_df_update_polar(sdr_df_t *df, float heading_deg, float rssi_dbm)
 {
     if (!df) return;
@@ -86,7 +136,6 @@ void sdr_df_update_polar(sdr_df_t *df, float heading_deg, float rssi_dbm)
         df->polar_dbm[bin] = 0.7f * df->polar_dbm[bin] + 0.3f * rssi_dbm;
     }
 
-    /* Recompute strongest sector across all seen bins */
     int best_i = -1;
     float best_v = -999.0f;
     for (int i = 0; i < SDR_DF_BINS; i++) {
