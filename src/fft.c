@@ -38,12 +38,21 @@ void sdr_fft_init(sdr_fft_t *f)
 
 void sdr_fft_compute(const sdr_fft_t *f, const int8_t *iq, float out_pwr[SDR_FFT_N])
 {
+    /* Subtract segment DC mean before windowing to suppress zero-IF LO/DC spikes. */
+    float mean_i = 0.0f, mean_q = 0.0f;
+    for (unsigned i = 0; i < SDR_FFT_N; i++) {
+        mean_i += (float)iq[2u * i];
+        mean_q += (float)iq[2u * i + 1u];
+    }
+    mean_i /= (float)SDR_FFT_N;
+    mean_q /= (float)SDR_FFT_N;
+
     float re[SDR_FFT_N], im[SDR_FFT_N];
     for (unsigned i = 0; i < SDR_FFT_N; i++) {
         unsigned j = bit_reverse(i);
         float w = f->win[i];
-        re[j] = (float)iq[2u * i] * w;
-        im[j] = (float)iq[2u * i + 1u] * w;
+        re[j] = ((float)iq[2u * i] - mean_i) * w;
+        im[j] = ((float)iq[2u * i + 1u] - mean_q) * w;
     }
 
     for (unsigned len = 2; len <= SDR_FFT_N; len <<= 1) {
@@ -103,6 +112,8 @@ int sdr_fft_welch_iq8(const sdr_fft_t *f,
         if (dbm < SDR_DBM_FLOOR) dbm = SDR_DBM_FLOOR;
         out_dbm[i] = dbm;
     }
+    /* Interpolate center DC bin (128) from neighbors to eliminate residual LO leakage. */
+    out_dbm[SDR_FFT_N / 2] = 0.5f * (out_dbm[SDR_FFT_N / 2 - 1] + out_dbm[SDR_FFT_N / 2 + 1]);
     return segs;
 }
 

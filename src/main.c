@@ -5,9 +5,8 @@
  *   - Streams RADIO_ALL with IQP_F_FOUR (IQP_FMT_IQ8X4) and deinterleaves Ant 0..3 in software
  *     while computing live 4-antenna RMS power for DF mode.
  *   - Maps FFT bins using exact SDR_SAMPLE_RATE_HZ (15.36 MHz) within the clean +/-4.2 MHz passband.
- *   - Polls tg_ui_key() on every 8 MHz step for instant joystick & BACK responsiveness.
- *   - Renders spectrum, scrolling waterfall, channel overlay ticks/labels (Analog/O4/Wi-Fi),
- *     5x7 HUD text, and DF 4-antenna bars + 360-degree polar RSSI rose directly to tg_ui_pixels().
+ *   - Presents progressive spectrum updates + a scan progress bar during full-band sweeps.
+ *   - Polls tg_ui_key(g_ui, 1) on every 8 MHz step for instant joystick & BACK responsiveness.
  */
 #include <math.h>
 #include <stdio.h>
@@ -37,7 +36,7 @@
 
 #define SDR_DISP_BINS     512
 #define SDR_IQ_FLAGS      (RADIO_FLAGS | IQP_F_FOUR)
-#define SDR_SETTLE_FRAMES 2
+#define SDR_SETTLE_FRAMES 1
 #define SDR_FRAME_TMO_MS  120
 
 typedef struct {
@@ -47,6 +46,7 @@ typedef struct {
     uint32_t  frames_ok;
     uint32_t  frames_tmo;
     uint8_t   last_fmt;
+    int       last_key;
 } capture_ctx_t;
 
 static int find_hook(char *out, size_t n)
@@ -298,23 +298,30 @@ static sdr_key_t map_tg_key(int k)
     }
 }
 
-static int poll_keys(tg_ui *g_ui, sdr_ui_state_t *ui)
+static int poll_keys(tg_ui *g_ui, sdr_ui_state_t *ui, capture_ctx_t *cap)
 {
     for (;;) {
-        int tk = tg_ui_key(g_ui, 0);
+        int tk = tg_ui_key(g_ui, 1);
         if (tk <= 0) return 0;
+        cap->last_key = tk;
         if (sdr_ui_handle_key(ui, map_tg_key(tk))) return 1;
     }
 }
 
 static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_result_t *bench,
-                     const capture_ctx_t *cap, const sdr_df_t *df)
+                     const capture_ctx_t *cap, const sdr_df_t *df, float sweep_frac)
 {
     draw_channel_overlay(px, ui);
     if (ui->mode == SDR_MODE_DF) draw_df_panel(px, df);
 
     uint32_t top_col = bench->overload ? 0xffc02020u : 0xff101a24u;
     fill_rect(px, 0, 0, TG_UI_W, 80, top_col);
+
+    /* Scan progress bar along bottom edge of top HUD */
+    if (sweep_frac > 0.0f && sweep_frac < 1.0f) {
+        int pw = (int)(sweep_frac * (float)TG_UI_W);
+        fill_rect(px, 0, 74, pw, 6, 0xff34f5a4u);
+    }
 
     char top[160];
     snprintf(top, sizeof top, "SDR %s | %s | %s | PK %.1f MHZ %.0f DBM (%s %+.1f) | F:%u/%u",
@@ -333,8 +340,8 @@ static void draw_hud(uint32_t *px, const sdr_ui_state_t *ui, const sdr_bench_res
                  sdr_mode_label(ui->mode), sdr_gain_label(ui->gain),
                  sdr_overlay_label(ui->overlay), ui->ref_frozen ? "ON" : "OFF", ui->ant_mode);
     } else {
-        snprintf(bot, sizeof bot, "CUR %.2f MHZ | %.0f - %.0f MHZ | UP/DN ZOOM | OK MENU | BACK EXIT",
-                 ui->cursor_mhz, ui->win_lo_mhz, ui->win_hi_mhz);
+        snprintf(bot, sizeof bot, "CUR %.2f MHZ | %.0f - %.0f MHZ | UP/DN ZOOM | OK MENU | BACK EXIT | K:%d",
+                 ui->cursor_mhz, ui->win_lo_mhz, ui->win_hi_mhz, cap->last_key);
     }
     draw_text(px, 24, 1038, bot, 3, 0xffd0e8ffu);
 
@@ -426,7 +433,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 }
             }
         }
-        if (poll_keys(g_ui, &ui)) { quit = 1; break; }
+        if (poll_keys(g_ui, &ui, &cap)) { quit = 1; break; }
 #endif
         if (ui.zero_hdg_req) {
             sdr_df_zero_heading(&df, raw_yaw_deg);
@@ -467,10 +474,11 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             if (streaming_live) { radio_stop(); streaming_live = 0; }
 #ifndef TG_HOST
             sdr_span_t start_span = ui.span;
+            int step_i = 0;
 #endif
             for (float f = ui.win_lo_mhz + 4.0f; f <= ui.win_hi_mhz - 3.9f && !*stop && !quit; f += 8.0f) {
 #ifndef TG_HOST
-                if (poll_keys(g_ui, &ui)) { quit = 1; break; }
+                if (poll_keys(g_ui, &ui, &cap)) { quit = 1; break; }
                 if (ui.span != start_span) break;
 #endif
                 if (radio_tune((int)(f + 0.5f)) != 0) continue;
@@ -484,6 +492,23 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                                        ui.win_lo_mhz, ui.win_hi_mhz, span_mhz, live_dbm);
                 }
                 radio_stop();
+
+#ifndef TG_HOST
+                /* Progressive spectrum + scan progress bar update every 4 steps */
+                if ((++step_i & 3) == 0) {
+                    float frac = (f - ui.win_lo_mhz) / span_mhz;
+                    sdr_bench_result_t pb;
+                    sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
+                                      ui.win_lo_mhz, ui.win_hi_mhz, ui.overlay, any_clip, &pb);
+                    uint32_t *px = tg_ui_pixels(g_ui);
+                    sdr_spec_draw(px, TG_UI_W, TG_UI_H, 0, 80, TG_UI_W, 440,
+                                  live_dbm, peak_dbm, ui.ref_frozen ? ref_dbm : NULL,
+                                  SDR_DISP_BINS, SDR_DB_MIN_DEF, SDR_DB_MAX_DEF);
+                    sdr_wf_blit(&wf, px, TG_UI_W, TG_UI_H, 0, 540);
+                    draw_hud(px, &ui, &pb, &cap, &df, frac);
+                    tg_ui_present(g_ui);
+                }
+#endif
             }
         }
 
@@ -515,7 +540,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                       live_dbm, peak_dbm, ui.ref_frozen ? ref_dbm : NULL,
                       SDR_DISP_BINS, SDR_DB_MIN_DEF, SDR_DB_MAX_DEF);
         sdr_wf_blit(&wf, px, TG_UI_W, TG_UI_H, 0, 540);
-        draw_hud(px, &ui, &bench, &cap, &df);
+        draw_hud(px, &ui, &bench, &cap, &df, 1.0f);
         tg_ui_present(g_ui);
 #endif
     }
