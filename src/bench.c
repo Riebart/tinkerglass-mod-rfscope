@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const sdr_channel_t CH_ANALOG[] = {
@@ -29,6 +30,27 @@ static const sdr_channel_t CH_WIFI[] = {
     { "W153", 5765.0f, 20.0f }, { "W157", 5785.0f, 20.0f },
     { "W161", 5805.0f, 20.0f }, { "W165", 5825.0f, 20.0f },
 };
+
+static int cmp_double_asc(const void *a, const void *b)
+{
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static int cmp_float_asc(const void *a, const void *b)
+{
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static int cmp_chan_cleanest(const void *a, const void *b)
+{
+    const sdr_chan_scan_t *ca = (const sdr_chan_scan_t *)a;
+    const sdr_chan_scan_t *cb = (const sdr_chan_scan_t *)b;
+    if (ca->dirtiness < cb->dirtiness) return -1;
+    if (ca->dirtiness > cb->dirtiness) return  1;
+    return (ca->true_dbm > cb->true_dbm) - (ca->true_dbm < cb->true_dbm);
+}
 
 const sdr_channel_t *sdr_overlay_table(sdr_overlay_t ovl, int *out_n)
 {
@@ -64,6 +86,48 @@ int sdr_overlay_nearest(sdr_overlay_t ovl, float freq_mhz, sdr_channel_t *out)
     return 0;
 }
 
+double sdr_rank_clean_channels(sdr_chan_scan_t *ch, int n)
+{
+    if (!ch || n <= 0) return -95.0;
+    if (n > 64) n = 64;
+
+    double tmp_dbm[64], tmp_rms[64];
+    for (int i = 0; i < n; i++) {
+        tmp_dbm[i] = (double)ch[i].true_dbm;
+        tmp_rms[i] = ch[i].rms;
+    }
+    qsort(tmp_dbm, (size_t)n, sizeof(double), cmp_double_asc);
+    qsort(tmp_rms, (size_t)n, sizeof(double), cmp_double_asc);
+    double floor_dbm = tmp_dbm[n / 2];
+    double med_rms   = tmp_rms[n / 2];
+    double occ_rms   = med_rms * 2.0 + 4.0;
+
+    for (int i = 0; i < n; i++) {
+        double excess = (double)ch[i].true_dbm - floor_dbm;
+        if (excess < 0.0) excess = 0.0;
+
+        double crest = (ch[i].rms > 1.0) ? (ch[i].peak / ch[i].rms) : 1.0;
+        double burst_pen = (crest > 4.5) ? (crest - 4.5) * 3.0 : 0.0;
+
+        double adj_pen = 0.0;
+        for (int j = 0; j < n; j++) {
+            if (i == j) continue;
+            int df = abs((int)ch[i].freq_mhz - (int)ch[j].freq_mhz);
+            double j_ex = (double)ch[j].true_dbm - floor_dbm;
+            if (j_ex <= 3.0) continue;
+            if      (df <= 10) adj_pen += 0.90 * j_ex;
+            else if (df <= 20) adj_pen += 0.45 * j_ex;
+            else if (df <= 35) adj_pen += 0.18 * j_ex;
+        }
+
+        double occ_pen = (ch[i].has_sync_or_mod || ch[i].rms >= occ_rms) ? 50.0 : 0.0;
+        ch[i].dirtiness = excess + 1.5 * burst_pen + 0.7 * adj_pen + occ_pen;
+    }
+
+    qsort(ch, (size_t)n, sizeof(ch[0]), cmp_chan_cleanest);
+    return floor_dbm;
+}
+
 int sdr_bench_measure(const float *bins_dbm,
                       const float *ref_dbm,
                       int n_bins,
@@ -81,6 +145,13 @@ int sdr_bench_measure(const float *bins_dbm,
     for (int i = 1; i < n_bins; i++) {
         if (bins_dbm[i] > pk_v) { pk_v = bins_dbm[i]; pk = i; }
     }
+
+    /* Adaptive median noise floor across the active spectrum window. */
+    float sorted[512];
+    int m = n_bins < 512 ? n_bins : 512;
+    for (int i = 0; i < m; i++) sorted[i] = bins_dbm[i];
+    qsort(sorted, (size_t)m, sizeof(float), cmp_float_asc);
+    out->noise_floor_dbm = sorted[m / 2];
 
     float bin_mhz = (win_hi_mhz - win_lo_mhz) / (float)(n_bins - 1);
     float sub = 0.0f;
@@ -120,5 +191,50 @@ int sdr_bench_measure(const float *bins_dbm,
         out->has_ref = 1;
         out->ref_delta_db = pk_v - ref_dbm[pk];
     }
+
+    /* Rank overlay channels inside the active window to recommend cleanest open channel. */
+    out->clean_ch_name = "";
+    int tbl_n = 0;
+    const sdr_channel_t *tbl = sdr_overlay_table(ovl, &tbl_n);
+    if (tbl && tbl_n > 0) {
+        sdr_chan_scan_t scans[64];
+        int sc_n = 0;
+        for (int i = 0; i < tbl_n && sc_n < 64; i++) {
+            float fc = tbl[i].center_mhz;
+            if (fc < win_lo_mhz || fc > win_hi_mhz) continue;
+            float half = tbl[i].bw_mhz * 0.5f;
+            int b0 = (int)(((fc - half - win_lo_mhz) / (win_hi_mhz - win_lo_mhz)) * (float)(n_bins - 1));
+            int b1 = (int)(((fc + half - win_lo_mhz) / (win_hi_mhz - win_lo_mhz)) * (float)(n_bins - 1));
+            if (b0 < 0) b0 = 0;
+            if (b1 >= n_bins) b1 = n_bins - 1;
+            if (b1 < b0) continue;
+
+            double sum_lin = 0.0, max_db = -999.0;
+            for (int b = b0; b <= b1; b++) {
+                double v = (double)bins_dbm[b];
+                if (v > max_db) max_db = v;
+                sum_lin += pow(10.0, v / 10.0);
+            }
+            double avg_db = 10.0 * log10(sum_lin / (double)(b1 - b0 + 1));
+            double rms_lin  = pow(10.0, (avg_db + 95.0) / 20.0);
+            double peak_lin = pow(10.0, (max_db + 95.0) / 20.0);
+
+            scans[sc_n].name            = tbl[i].name;
+            scans[sc_n].freq_mhz        = (uint16_t)(fc + 0.5f);
+            scans[sc_n].rms             = rms_lin;
+            scans[sc_n].peak            = peak_lin;
+            scans[sc_n].true_dbm        = (int)llround(avg_db);
+            scans[sc_n].has_sync_or_mod = (max_db > (double)out->noise_floor_dbm + 15.0) ? 1 : 0;
+            scans[sc_n].dirtiness       = 0.0;
+            sc_n++;
+        }
+        if (sc_n > 0) {
+            sdr_rank_clean_channels(scans, sc_n);
+            out->clean_ch_name   = scans[0].name;
+            out->clean_ch_mhz    = (float)scans[0].freq_mhz;
+            out->clean_dirtiness = (float)scans[0].dirtiness;
+        }
+    }
+
     return 0;
 }
