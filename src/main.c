@@ -4,6 +4,7 @@
  *   - Calls radio_park() BEFORE radio_open() so radio_park()'s close(R.fd) does not clobber R.fd.
  *   - Streams RADIO_ALL with IQP_F_FOUR (IQP_FMT_IQ8X4) and deinterleaves Ant 0..3 in software
  *     while computing live 4-antenna RMS power for DF mode.
+ *   - Maps FFT bins using exact SDR_SAMPLE_RATE_HZ (15.36 MHz) within the clean +/-4.2 MHz passband.
  *   - Polls tg_ui_key() on every 8 MHz step for instant joystick & BACK responsiveness.
  *   - Renders spectrum, scrolling waterfall, channel overlay ticks/labels (Analog/O4/Wi-Fi),
  *     5x7 HUD text, and DF 4-antenna bars + 360-degree polar RSSI rose directly to tg_ui_pixels().
@@ -74,7 +75,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     for (int tries = 0; tries < SDR_SETTLE_FRAMES + 3; tries++) {
         f = radio_next(SDR_FRAME_TMO_MS);
         if (!f) { ctx->frames_tmo++; return -1; }
-        if (f->u.h.n > 0) {
+        if (f->u.h.n >= SDR_FFT_N) {
             if (++settled >= SDR_SETTLE_FRAMES) break;
         }
         radio_done();
@@ -93,7 +94,6 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         static int8_t iq_buf[SDR_FFT_N * 2 * 4];
         size_t n_samp = f->u.h.n;
         if (n_samp > SDR_FFT_N * 4u) n_samp = SDR_FFT_N * 4u;
-        if (n_samp < SDR_FFT_N) n_samp = SDR_FFT_N;
         int ant = ctx->ant_idx & 3;
         const int8_t *src = (const int8_t *)payload;
         double sum_p[4] = { 0.0, 0.0, 0.0, 0.0 };
@@ -121,7 +121,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
             ctx->last_ant_dbm[a] = (p > 0u) ? (10.0f * log10f((float)p) - 90.0f - (float)gain_db) : SDR_DB_MIN_DEF;
         }
         const int8_t *iq = (const int8_t *)(payload + IQP_IQ8_MRC4_PRELUDE);
-        size_t n_samp = (f->u.h.n >= SDR_FFT_N) ? (size_t)f->u.h.n : (size_t)SDR_FFT_N;
+        size_t n_samp = (size_t)f->u.h.n;
         if (n_samp > 2048u) n_samp = 2048u;
         sdr_fft_welch_iq8(&ctx->fft, iq, n_samp, out_dbm, gain_db, up_bits);
     } else {
@@ -144,10 +144,13 @@ static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
                                float win_lo, float win_hi, float span_mhz,
                                float live_dbm[SDR_DISP_BINS])
 {
+    const float bin_mhz = ((float)SDR_SAMPLE_RATE_HZ / 1e6f) / (float)SDR_FFT_N; /* 0.06 MHz */
     for (int b = 0; b < SDR_FFT_N; b++) {
-        float bin_f = center_f - 5.0f + ((float)b / (float)(SDR_FFT_N - 1)) * 10.0f;
+        float offset_mhz = ((float)b - (float)(SDR_FFT_N / 2)) * bin_mhz;
+        if (fabsf(offset_mhz) > 4.2f) continue; /* keep clean central 8.4 MHz passband */
+        float bin_f = center_f + offset_mhz;
         if (bin_f < win_lo || bin_f > win_hi) continue;
-        int idx = (int)(((bin_f - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1));
+        int idx = (int)(((bin_f - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1) + 0.5f);
         if (idx < 0) idx = 0;
         if (idx >= SDR_DISP_BINS) idx = SDR_DISP_BINS - 1;
         if (win_dbm[b] > live_dbm[idx]) live_dbm[idx] = win_dbm[b];
