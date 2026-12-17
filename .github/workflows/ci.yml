@@ -39,6 +39,15 @@ jobs:
           cache-dependency-path: platform/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
         working-directory: platform
+      - name: Enable SDR_DEBUG_PERF for CI builds
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "mod/mod.json";
+            const m = JSON.parse(fs.readFileSync(p, "utf8"));
+            m.build.bins.sdr.cflags = [...(m.build.bins.sdr.cflags || []), "-DSDR_DEBUG_PERF"];
+            fs.writeFileSync(p, JSON.stringify(m, null, 2));
+          '
       - run: ./tg dev pack --dir=../mod
         working-directory: platform
       - name: Name mod archive
