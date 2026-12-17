@@ -8,7 +8,9 @@
  *         streams RADIO_ALL (IQ8X4), runs Welch FFT + 4-ant RMS power, and publishes live_dbm
  *         + sweep progress + perf timings back to the UI thread.
  *   - Fast sweep path: uses proven async URB stream with chunk_frames=4 (~2.1 ms per chunk)
- *     so radio_stop() drains in ~3-4 ms instead of 43 ms, and skips redundant gain writes.
+ *     so radio_stop() drains in ~10 ms instead of 43 ms, and skips redundant gain writes.
+ *   - Gap-free spectrum stitching: 10 MHz step with ±5.5 MHz overlap, updating only bins
+ *     that receive FFT data (no boundary pre-wipe) and 3 settle frames per tune step.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
  */
 #include <math.h>
@@ -40,10 +42,10 @@
 
 #define SDR_DISP_BINS      512
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
-#define SDR_SETTLE_FRAMES  1
+#define SDR_SETTLE_FRAMES  3
 #define SDR_FRAME_TMO_MS   120
-#define SDR_SWEEP_STEP_MHZ 12.0f
-#define SDR_SWEEP_HALF_MHZ 6.0f
+#define SDR_SWEEP_STEP_MHZ 10.0f
+#define SDR_SWEEP_HALF_MHZ 5.5f
 #define SDR_SWEEP_CHUNK    4u
 
 typedef struct {
@@ -158,7 +160,6 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     capture_ctx_t *ctx = (capture_ctx_t *)vctx;
     uint64_t t0 = now_us();
 
-    /* Only trigger gapless gain change when gain actually differs from the tuned window's gain. */
     if (gain_db != ctx->tuned_gain_db) {
         radio_gain_again(gain_db);
         ctx->tuned_gain_db = gain_db;
@@ -166,7 +167,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
 
     radio_frame_t *f = NULL;
     int settled = 0;
-    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 3; tries++) {
+    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 4; tries++) {
         f = radio_next(SDR_FRAME_TMO_MS);
         if (!f) { ctx->frames_tmo++; return -1; }
         if (f->u.h.n >= SDR_FFT_N) {
@@ -191,30 +192,31 @@ static void reset_trace(float *buf, int n, float val)
     for (int i = 0; i < n; i++) buf[i] = val;
 }
 
+/*
+ * Project one FFT window onto live_dbm[] without pre-wiping boundary bins:
+ * only display bins that actually receive at least one FFT bin are updated.
+ */
 static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
                                float win_lo, float win_hi, float span_mhz,
                                float half_bw_mhz, float live_dbm[SDR_DISP_BINS])
 {
-    float slice_lo = center_f - half_bw_mhz;
-    float slice_hi = center_f + half_bw_mhz;
-    if (slice_lo < win_lo) slice_lo = win_lo;
-    if (slice_hi > win_hi) slice_hi = win_hi;
-    int i0 = (int)(((slice_lo - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1));
-    int i1 = (int)(((slice_hi - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1) + 0.5f);
-    if (i0 < 0) i0 = 0;
-    if (i1 >= SDR_DISP_BINS) i1 = SDR_DISP_BINS - 1;
-    for (int i = i0; i <= i1; i++) live_dbm[i] = SDR_DB_MIN_DEF;
+    float slice_max[SDR_DISP_BINS];
+    for (int i = 0; i < SDR_DISP_BINS; i++) slice_max[i] = -999.0f;
 
     const float bin_mhz = ((float)SDR_SAMPLE_RATE_HZ / 1e6f) / (float)SDR_FFT_N;
     for (int b = 0; b < SDR_FFT_N; b++) {
         float offset_mhz = ((float)b - (float)(SDR_FFT_N / 2)) * bin_mhz;
-        if (fabsf(offset_mhz) > half_bw_mhz + 0.1f) continue;
+        if (fabsf(offset_mhz) > half_bw_mhz) continue;
         float bin_f = center_f + offset_mhz;
         if (bin_f < win_lo || bin_f > win_hi) continue;
         int idx = (int)(((bin_f - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1) + 0.5f);
         if (idx < 0) idx = 0;
         if (idx >= SDR_DISP_BINS) idx = SDR_DISP_BINS - 1;
-        if (win_dbm[b] > live_dbm[idx]) live_dbm[idx] = win_dbm[b];
+        if (win_dbm[b] > slice_max[idx]) slice_max[idx] = win_dbm[b];
+    }
+
+    for (int i = 0; i < SDR_DISP_BINS; i++) {
+        if (slice_max[i] > -998.0f) live_dbm[i] = slice_max[i];
     }
 }
 
