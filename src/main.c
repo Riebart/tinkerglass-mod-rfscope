@@ -4,11 +4,11 @@
  *   - Decoupled 2-thread architecture:
  *       * UI + Input thread (main): runs at ~60 Hz on tg_ui_key(16), handles joystick/OK/BACK,
  *         IMU yaw, spectrum/waterfall rendering, and pushes UI config changes via sdr_shared_t.
- *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/start/next/stop/close,
+ *       * RF + FFT thread (rf_thread): owns Sparrow2 radio_park/open/tune/grab/start/stop/close,
  *         streams RADIO_ALL (IQ8X4), runs Welch FFT + 4-ant RMS power, and publishes live_dbm
  *         + sweep progress + perf timings back to the UI thread.
- *   - Seamless rolling sweep: updates each 12 MHz slice in-place without wiping untouched bins,
- *     eliminating discrete gaps and cutting full-band sweep time by ~34%.
+ *   - Fast sweep path: uses synchronous 2-frame radio_grab() (zero radio_stop() drain) and
+ *     only writes gain when gain_db changes.
  *   - Compile with -DSDR_DEBUG_PERF (enabled in CI builds only) to display on-screen timing debug.
  */
 #include <math.h>
@@ -38,19 +38,23 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SDR_DISP_BINS     512
-#define SDR_IQ_FLAGS      (RADIO_FLAGS | IQP_F_FOUR)
-#define SDR_SETTLE_FRAMES 1
-#define SDR_FRAME_TMO_MS  120
+#define SDR_DISP_BINS      512
+#define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
+#define SDR_SETTLE_FRAMES  1
+#define SDR_FRAME_TMO_MS   120
 #define SDR_SWEEP_STEP_MHZ 12.0f
 #define SDR_SWEEP_HALF_MHZ 6.0f
 
 typedef struct {
     int       ant_idx;
+    int       sweep_mode;    /* 1 = use fast single-shot radio_grab(), 0 = streaming radio_next() */
+    int       tuned_mhz;
+    int       tuned_gain_db;
     sdr_fft_t fft;
     float     last_ant_dbm[4];
     uint32_t  frames_ok;
     uint32_t  frames_tmo;
+    float     last_tune_ms;
     float     last_cap_ms;
     float     last_fft_ms;
 } capture_ctx_t;
@@ -102,30 +106,10 @@ static int find_hook(char *out, size_t n)
     return (k > 0 && (size_t)k < n) ? 0 : -1;
 }
 
-static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
+static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_db,
+                          float out_dbm[SDR_FFT_N], uint16_t *out_peak)
 {
-    capture_ctx_t *ctx = (capture_ctx_t *)vctx;
-    uint64_t t0 = now_us();
-    radio_gain_again(gain_db);
-
-    radio_frame_t *f = NULL;
-    int settled = 0;
-    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 3; tries++) {
-        f = radio_next(SDR_FRAME_TMO_MS);
-        if (!f) { ctx->frames_tmo++; return -1; }
-        if (f->u.h.n >= SDR_FFT_N) {
-            if (++settled >= SDR_SETTLE_FRAMES) break;
-        }
-        radio_done();
-        f = NULL;
-    }
-    if (!f) { ctx->frames_tmo++; return -1; }
-    uint64_t t1 = now_us();
-    ctx->last_cap_ms = (float)(t1 - t0) * 1e-3f;
-
-    ctx->frames_ok++;
     if (out_peak) *out_peak = f->u.h.peak;
-
     const uint8_t *payload = f->u.bytes + sizeof f->u.h;
     const uint8_t fmt = f->u.h.fmt & IQP_FMT_MASK;
 
@@ -169,7 +153,57 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         if (dbm < SDR_DB_MIN_DEF) dbm = SDR_DB_MIN_DEF;
         for (int i = 0; i < SDR_FFT_N; i++) out_dbm[i] = dbm;
     }
+}
 
+static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
+{
+    capture_ctx_t *ctx = (capture_ctx_t *)vctx;
+
+    if (ctx->sweep_mode) {
+        /* Single-shot fast sweep: only re-tune if gain changed for a 2nd HDR/AUTO shot. */
+        if (gain_db != ctx->tuned_gain_db) {
+            uint64_t tt = now_us();
+            radio_gain(gain_db);
+            if (radio_tune(ctx->tuned_mhz) != 0) { ctx->frames_tmo++; return -1; }
+            ctx->tuned_gain_db = gain_db;
+            ctx->last_tune_ms = (float)(now_us() - tt) * 1e-3f;
+        }
+        static radio_frame_t f;
+        uint64_t t0 = now_us();
+        if (radio_grab(RADIO_ALL, SDR_IQ_FLAGS, &f) != 0 || f.u.h.n < SDR_FFT_N) {
+            ctx->frames_tmo++;
+            return -1;
+        }
+        uint64_t t1 = now_us();
+        ctx->last_cap_ms = (float)(t1 - t0) * 1e-3f;
+        ctx->frames_ok++;
+        process_frame(ctx, &f, gain_db, out_dbm, out_peak);
+        ctx->last_fft_ms = (float)(now_us() - t1) * 1e-3f;
+        return 0;
+    }
+
+    /* Streaming Live mode */
+    uint64_t t0 = now_us();
+    if (gain_db != ctx->tuned_gain_db) {
+        radio_gain_again(gain_db);
+        ctx->tuned_gain_db = gain_db;
+    }
+    radio_frame_t *f = NULL;
+    int settled = 0;
+    for (int tries = 0; tries < SDR_SETTLE_FRAMES + 3; tries++) {
+        f = radio_next(SDR_FRAME_TMO_MS);
+        if (!f) { ctx->frames_tmo++; return -1; }
+        if (f->u.h.n >= SDR_FFT_N) {
+            if (++settled >= SDR_SETTLE_FRAMES) break;
+        }
+        radio_done();
+        f = NULL;
+    }
+    if (!f) { ctx->frames_tmo++; return -1; }
+    uint64_t t1 = now_us();
+    ctx->last_cap_ms = (float)(t1 - t0) * 1e-3f;
+    ctx->frames_ok++;
+    process_frame(ctx, f, gain_db, out_dbm, out_peak);
     ctx->last_fft_ms = (float)(now_us() - t1) * 1e-3f;
     radio_done();
     return 0;
@@ -180,8 +214,6 @@ static void reset_trace(float *buf, int n, float val)
     for (int i = 0; i < n; i++) buf[i] = val;
 }
 
-/* Overwrites only the display bins within [center_f - half_bw, center_f + half_bw]
- * so rolling sweeps stay seamless with zero gaps. */
 static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
                                float win_lo, float win_hi, float span_mhz,
                                float half_bw_mhz, float live_dbm[SDR_DISP_BINS])
@@ -226,6 +258,7 @@ static void *rf_thread_fn(void *arg)
 
     capture_ctx_t cap;
     memset(&cap, 0, sizeof cap);
+    cap.tuned_gain_db = RADIO_GAIN_NONE;
     sdr_fft_init(&cap.fft);
 
     float local_live[SDR_DISP_BINS];
@@ -259,14 +292,18 @@ static void *rf_thread_fn(void *arg)
         uint64_t t_swp0 = now_us();
 
         if (span == SDR_SPAN_LIVE) {
+            cap.sweep_mode = 0;
             int target_mhz = (int)(center + 0.5f);
             float ms_tune = 0.0f;
             if (!streaming_live || live_mhz != target_mhz) {
                 if (streaming_live) { radio_stop(); streaming_live = 0; }
                 uint64_t tt = now_us();
+                int init_g = (gain == SDR_GAIN_LOW) ? SDR_GAIN_LOW_DB : SDR_GAIN_HIGH_DB;
+                radio_gain(init_g);
                 if (radio_tune(target_mhz) == 0 && radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
                     streaming_live = 1;
                     live_mhz = target_mhz;
+                    cap.tuned_gain_db = init_g;
                 }
                 ms_tune = (float)(now_us() - tt) * 1e-3f;
             }
@@ -296,7 +333,10 @@ static void *rf_thread_fn(void *arg)
             pthread_mutex_unlock(&sh->mu);
         } else {
             if (streaming_live) { radio_stop(); streaming_live = 0; }
+            cap.sweep_mode = 1;
+            int init_g = (gain == SDR_GAIN_LOW) ? SDR_GAIN_LOW_DB : SDR_GAIN_HIGH_DB;
             int aborted = 0;
+
             for (float f = win_lo + SDR_SWEEP_HALF_MHZ;
                  f <= win_hi + SDR_SWEEP_HALF_MHZ - 0.5f;
                  f += SDR_SWEEP_STEP_MHZ) {
@@ -310,11 +350,14 @@ static void *rf_thread_fn(void *arg)
                 pthread_mutex_unlock(&sh->mu);
                 if (changed) { aborted = 1; break; }
 
+                int tune_mhz = (int)(tune_f + 0.5f);
                 uint64_t tt = now_us();
-                if (radio_tune((int)(tune_f + 0.5f)) != 0) continue;
-                float ms_tune = (float)(now_us() - tt) * 1e-3f;
+                radio_gain(init_g);
+                if (radio_tune(tune_mhz) != 0) continue;
+                cap.last_tune_ms = (float)(now_us() - tt) * 1e-3f;
+                cap.tuned_mhz = tune_mhz;
+                cap.tuned_gain_db = init_g;
 
-                if (radio_start(RADIO_ALL, SDR_IQ_FLAGS) != 0) continue;
                 int clipped = 0, used_gain = 0;
                 if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
                                            win_dbm, &clipped, &used_gain) == 0) {
@@ -322,9 +365,6 @@ static void *rf_thread_fn(void *arg)
                     map_window_to_disp(tune_f, win_dbm, win_lo, win_hi, span_mhz,
                                        SDR_SWEEP_HALF_MHZ, local_live);
                 }
-                uint64_t ts = now_us();
-                radio_stop();
-                float ms_stop = (float)(now_us() - ts) * 1e-3f;
 
                 float frac = (tune_f - win_lo) / span_mhz;
                 if (frac > 1.0f) frac = 1.0f;
@@ -336,10 +376,10 @@ static void *rf_thread_fn(void *arg)
                     sh->sweep_frac = frac;
                     sh->frames_ok  = cap.frames_ok;
                     sh->frames_tmo = cap.frames_tmo;
-                    sh->ms_tune    = ms_tune;
+                    sh->ms_tune    = cap.last_tune_ms;
                     sh->ms_cap     = cap.last_cap_ms;
                     sh->ms_fft     = cap.last_fft_ms;
-                    sh->ms_stop    = ms_stop;
+                    sh->ms_stop    = 0.0f;
                 }
                 pthread_mutex_unlock(&sh->mu);
             }

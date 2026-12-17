@@ -78,6 +78,17 @@ static int bulk(int ep, void *data, unsigned len, unsigned ms) {
     return ioctl(R.fd, USBDEVFS_BULK, &b);
 }
 
+static int bulk_exact(int ep, void *data, unsigned len, unsigned ms) {
+    uint8_t *p = data;
+    while (len) {
+        int n = bulk(ep, p, len, ms);
+        if (n <= 0) return -1;
+        p += (unsigned)n;
+        len -= (unsigned)n;
+    }
+    return 0;
+}
+
 static int command(uint32_t cmd, uint32_t a0, uint32_t *status) {
     req_t q = { MAGIC, cmd, { a0, 0, 0, 0 } };
     rsp_t r;
@@ -159,9 +170,6 @@ int radio_hooked(void) {
     return ok;
 }
 
-/* The firmware fills in its search's channels about 0.3 s after the hook answers, passing through other values, and
- * starts to listen within 20 ms. An aircraft that is switched on is found in the first second; once linked, the
- * radio no longer follows these words. So they are changed the moment they are there. */
 #define SCAN_CH    0x71286ab0u
 #define SCAN_STOCK 0x00040a00u
 #define TUNED      0x71248f7cu
@@ -199,7 +207,7 @@ int radio_ready(void) {
 }
 
 static void release(void) {
-    close(R.fd); R.fd = -1;             /* first: the kernel may still receive into buf */
+    close(R.fd); R.fd = -1;
     free(R.buf); free(R.ring);
     R.buf = NULL; R.ring = NULL;
 }
@@ -213,7 +221,7 @@ static void cond_init(void) {
 }
 
 int radio_open(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;         /* for all streams of the program */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (pthread_once(&once, cond_init) != 0 || attach(0) < 0) return -1;
     R.buf = malloc((size_t)URBS * RADIO_FRAME_MAX);
     R.urb = RADIO_FRAME;
@@ -221,6 +229,7 @@ int radio_open(void) {
     R.gain_ok = gain_known();
     if (!R.gain_ok) fprintf(stderr, "radio: unknown firmware, the gain stays automatic\n");
     else R.gain_want = 0;
+    R.gain_now = RADIO_GAIN_NONE;
     if (R.buf && R.ring) return 0;
     release();
     return -1;
@@ -229,14 +238,48 @@ int radio_open(void) {
 int radio_tune(int mhz) {
     uint32_t st = 1;
     if (mhz < 5470 || mhz > 5969) return -1;
-    if (R.gain_ok && gain_set_idle(R.gain_want) < 0) return -1;     /* tuning opens a window with it */
-    R.gain_now = R.gain_want;
-    /* just after the radio's start its search takes a second or two to begin */
+    /* Skip the 19-word USB gain write when gain has not changed since the last tune. */
+    if (R.gain_ok && R.gain_want != R.gain_now) {
+        if (gain_set_idle(R.gain_want) < 0) return -1;
+        R.gain_now = R.gain_want;
+    }
     for (int i = 0; i < 5; i++) {
         if (command(CMD_TUNE, 2284u + (uint32_t)(mhz - 5470), &st) < 0) return -1;
         if (st == 0) return 0;
     }
     return -1;
+}
+
+int radio_grab(int antennas, uint32_t flags, radio_frame_t *out) {
+    if (R.fd < 0 || R.running || !out) return -1;
+    const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
+    const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
+    const int raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
+    const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
+    const uint32_t n_req = four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u :
+                           cp   ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
+                           raw  ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u :
+                                  RADIO_FRAME - hdr;
+    /* Request 2 frames with IQP_F_KEEP cleared so the hook stops itself automatically. */
+    req_t q = { MAGIC, CMD_IQ_STREAM_PACKED, { 2u, (uint32_t)antennas, n_req, flags & ~IQP_F_KEEP } };
+    if (bulk(R.ep_out, &q, sizeof q, 500) != (int)sizeof q) return -1;
+
+    rsp_t r;
+    if (bulk_exact(R.ep_in, &r, sizeof r, 500) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
+    const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
+    const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
+                            f == IQP_FMT_IQ8_MRC4 ? n * 2u + IQP_IQ8_MRC4_PRELUDE : n) + hdr;
+    if (bytes > RADIO_FRAME_MAX) return -1;
+
+    for (unsigned i = 0; i < 2u; i++) {
+        if (bulk_exact(R.ep_in, out->u.bytes, bytes, 500) < 0) return -1;
+    }
+    struct iqp_stats st;
+    if (bulk_exact(R.ep_in, &st, sizeof st, 500) < 0 || st.magic != IQP_STATS_MAGIC) return -1;
+    if (out->u.h.magic != IQP_MAGIC) return -1;
+    out->t_us = now_us();
+    out->gain = R.gain_now;
+    return 0;
 }
 
 /* ---- the stream ---- */
@@ -330,8 +373,6 @@ static int take_frame(unsigned bytes) {
     return 0;
 }
 
-/* One request's answer: a header, its frames, the hook's statistics. With `next`, that request
- * goes out right away, so that the hook finds it waiting and leaves no gap between the two. */
 static int chunk(const req_t *q, const req_t *next) {
     rsp_t r;
     struct iqp_stats st;
@@ -339,7 +380,6 @@ static int chunk(const req_t *q, const req_t *next) {
     const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
     const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
                             f == IQP_FMT_IQ8_MRC4 ? n * 2u + IQP_IQ8_MRC4_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
-    /* the hook counts from the ring's start: one begun anew in the middle is another run to both */
     if ((q->a[3] & IQP_F_CONTINUE) && !IQP_STATUS_RESUMED(r.status)) { R.pos = 0; R.run++; }
     if (bytes > RADIO_FRAME_MAX || (next && ask(next) < 0)) return -1;
     for (uint32_t i = 0; i < (q->a[0] & 0xffffu); i++) if (take_frame(bytes) < 0) return -1;
@@ -352,26 +392,15 @@ static int chunk(const req_t *q, const req_t *next) {
     return 0;
 }
 
-/* ---- gain ----
- * The O4 search listens with three gains in turn, taken from its gain-control tables when it opens
- * a receive window; holding the search keeps the window and with it the gain. So all three become
- * the gain we want, and a change needs a new window: the search runs for one request, then it is
- * held again. All of it is the radio's RAM; radio_close() puts the stock values back. */
+/* ---- gain ---- */
 #define SEARCH_WORD  0x7302a690u
 #define SEARCH_STOCK 0xe027e146u
 #define GAIN_TABLES  5u
-static const struct { uint32_t addr, a, b; } GAIN[GAIN_TABLES] = {      /* a: .. .. g0 g1, b: g2 .. .. .. */
+static const struct { uint32_t addr, a, b; } GAIN[GAIN_TABLES] = {
     { 0x71277468u, 0x0aec1900u, 0x06121e2du }, { 0x712775a4u, 0x0aec1900u, 0x06121e2du },
     { 0x712776e0u, 0x0aec1900u, 0x06121e2du }, { 0x7127781cu, 0x0aec1900u, 0x06121e28u },
     { 0x71277958u, 0x0aec1900u, 0x06121e2du },
 };
-/* Next to them, the receiver's calibration for our band, by antenna and for both bandwidths. Two of its bytes
- * switch the DC correction, which takes a signal's mean for an offset, and FM's mean over a short time is anything:
- *   0x01000000  a quick estimate when a window opens; with the other one too, every millisecond. Measured after it:
- *               14 % of the signal on average, up to 55 %, different for every antenna and window.
- *   0x00000100  slow tracking: 1-5 % (measured at 20 MHz).
- * Until the search has been on its second channel, the lowest bit is set too.
- * So only the slow one. What stays of that is taken out of the phases (offset.c). */
 #define DC_WORDS 8u
 #define DC_STOCK 0x01000100u
 #define DC_TRACK 0x00000100u
@@ -379,7 +408,6 @@ static const uint32_t DC[DC_WORDS] = { 0x7120ebd4u, 0x7120ebf0u, 0x7120ec0cu, 0x
                                        0x7120ec44u, 0x7120ec60u, 0x7120ec7cu, 0x7120ec98u };
 typedef struct { req_t q; uint32_t w[2 * GAIN_TABLES + DC_WORDS + 1][2]; } gain_msg_t;
 
-/* The message that sets a gain (RADIO_GAIN_NONE: the stock three) and lets the search run */
 static void gain_msg(gain_msg_t *m, int db) {
     const uint32_t g = (uint8_t)(int8_t)db;
     unsigned n = 0;
@@ -396,8 +424,6 @@ static void gain_msg(gain_msg_t *m, int db) {
     m->q = (req_t){ MAGIC, CMD_WRITE, { n, 0, 0, 0 } };
 }
 
-/* Is this the firmware the addresses are for? The gains themselves may be ours, from a run that
- * was killed. */
 static int gain_known(void) {
     uint32_t v;
     for (unsigned i = 0; i < GAIN_TABLES; i++) {
@@ -427,16 +453,11 @@ static int write_streaming(gain_msg_t *pm) {
     return read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_WRITE || r.status != m.q.a[0] || r.len ? -1 : 0;
 }
 
-
-/* Without a gap: the held search sent to its state 1, which opens a new window with the new gain (the AGC init copies
- * the presets) on the same channel, and is held again. 0 samples lost, a few lines. At 20 MHz with four receivers
- * (beyond the search's own limit of two) about one in 500-1000 of these stalls L1C into an assert and the radio
- * restarts (stress, 2026-12-09); flights change gain about once a minute, so that is one restart in 8-16 hours. */
-#define SEARCH_STATE 0x71248f40u        /* the held search's state: 2 */
+#define SEARCH_STATE 0x71248f40u
 static int gain_set_gapless(int db) {
     gain_msg_t m;
     gain_msg(&m, db);
-    m.w[m.q.a[0] - 1][0] = SEARCH_STATE;           /* instead of releasing the search */
+    m.w[m.q.a[0] - 1][0] = SEARCH_STATE;
     m.w[m.q.a[0] - 1][1] = 1u;
     return write_streaming(&m);
 }
@@ -446,14 +467,13 @@ void radio_gain(int db) {
     if (R.gain_ok) __atomic_store_n(&R.gain_want, db, __ATOMIC_RELAXED);
 }
 
-static struct { uint32_t run, at, len16; } g_fields;    /* under R.mu */
+static struct { uint32_t run, at, len16; } g_fields;
 void radio_fields(uint32_t run, uint32_t at, uint32_t len16) {
     pthread_mutex_lock(&R.mu);
     g_fields.run = run; g_fields.at = at; g_fields.len16 = len16;
     pthread_mutex_unlock(&R.mu);
 }
 
-/* A request with what is known of the fields now */
 static req_t with_fields(req_t q) {
     pthread_mutex_lock(&R.mu);
     const uint32_t at = g_fields.at, len16 = g_fields.run == R.run ? g_fields.len16 : HB_NONE;
@@ -462,9 +482,9 @@ static req_t with_fields(req_t q) {
     return q;
 }
 
-static int g_again;                     /* atomic; stays until it is done, also over a break of the stream */
+static int g_again;
 void radio_gain_again(int db) {
-    if (!R.gain_ok) return;             /* unknown firmware: nothing is written there */
+    if (!R.gain_ok) return;
     radio_gain(db);
     __atomic_store_n(&g_again, 1, __ATOMIC_RELEASE);
 }
@@ -494,7 +514,6 @@ static int stream(void) {
         pthread_mutex_unlock(&R.mu);
         q = more;
     }
-    /* one request is still out; after it a last frame that stops the radio's buffer */
     return chunk(&q, &last) < 0 || chunk(&last, NULL) < 0 ? -1 : 0;
 }
 
@@ -503,7 +522,7 @@ static void *reader(void *arg) {
     struct sched_param sp = { .sched_priority = 10 };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     for (int tries = 0;; tries++) {
-        const uint32_t before = R.st.frames;        /* only this thread writes it */
+        const uint32_t before = R.st.frames;
         const int r = stream();
         queue_stop();
         if (r == 0) break;
@@ -515,7 +534,7 @@ static void *reader(void *arg) {
         R.st.silent_ms = (uint32_t)((now_us() - R.good_us) / 1000u);
         pthread_mutex_unlock(&R.mu);
         if (over) break;
-        usleep(300000);                 /* the hook gives up on the broken transfer */
+        usleep(300000);
         uint8_t junk[16384];
         while (bulk(R.ep_in, junk, sizeof junk, 50) > 0) { }
     }
@@ -526,8 +545,6 @@ static void *reader(void *arg) {
 }
 
 int radio_start(int antennas, uint32_t flags) {
-    /* IQP_FMT_PH8X2, IQP_FMT_IQ8_MRC4: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
-     * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
@@ -576,7 +593,6 @@ void radio_close(void) {
     if (R.fd < 0) return;
     radio_stop();
     if (R.gain_ok && gain_set_idle(RADIO_GAIN_NONE) < 0) fprintf(stderr, "radio: the stock gains were not restored\n");
-    /* not back to O4's channels: it would link with an aircraft. Leaving analog restarts the radio anyway. */
     if (command(CMD_TUNE, PARK, NULL) < 0) fprintf(stderr, "radio: its search did not leave the channel\n");
     release();
 }
