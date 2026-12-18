@@ -1,21 +1,22 @@
 {
+  "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
   "sdk": "^1.0.0",
   "id": "riebart_rfscope",
-  "name": "5.8 GHz RF Analyzer",
+  "name": "rfscope",
   "version": "0.1.0",
   "summary": "5.8 GHz FFT spectrum analyzer, waterfall, bench alignment, and IMU direction finder.",
   "description": "Standalone 5.8 GHz RF diagnostic tool for DJI Goggles 3 using the Sparrow2 radio's complex I/Q stream. Features a full-screen FFT spectrum and scrolling waterfall, Low/High/Auto/HDR bracketed gain modes, bench VTX and antenna reference comparison, and IMU-assisted 360-degree direction finding.",
   "authors": [
     {
-      "name": "riebart",
-      "github": "https://github.com/riebart"
+      "name": "Riebart",
+      "github": "https://github.com/Riebart"
     }
   ],
   "license": "AGPL-3.0-or-later",
   "links": {
-    "source": "https://github.com/riebart/tinkerglass-mod-rfscope",
-    "issues": "https://github.com/riebart/tinkerglass-mod-rfscope/issues"
+    "source": "https://github.com/Riebart/tinkerglass-mod-rfscope",
+    "issues": "https://github.com/Riebart/tinkerglass-mod-rfscope/issues"
   },
   "platforms": {
     "zv902": "1.0.1600"
@@ -72,7 +73,7 @@
   },
   "menu": [
     {
-      "label": "5.8GHz RF Analyzer",
+      "label": "rfscope",
       "subtitle": "5.8 GHz spectrum, waterfall, and DF",
       "run": "rfscope",
       "priority": 210,
