@@ -136,7 +136,9 @@ int sdr_supervisor_run(const char *hook_path,
     if (sigaction(SIGINT, &sa, &old_int) != 0) goto restore_term;
     if (g_sup_stop) goto restore_int;
 
-    if (ops->load(hook_path, &g_sup_stop) < 0) goto restore_stock;
+    int load_rc = ops->load(hook_path, &g_sup_stop);
+    if (load_rc == SDR_LOAD_REJECTED) goto restore_int;
+    if (load_rc < 0) goto restore_stock;
     if (g_sup_stop) goto restore_stock;
     if (ops->gfsk_quiet) (void)ops->gfsk_quiet();
     if (g_sup_stop) goto restore_gfsk;

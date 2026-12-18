@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The way in is from OpenDJI's sdr/s2_ap_bringup.py, Copyright (c) 2026 LAP87, MIT (LICENSE.OpenDJI).
 #include "load.h"
+#include "../src/lock.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -387,7 +388,7 @@ int radio_stock(int wait) {
 int radio_load(const char *path, const volatile int *stop) {
     size_t n, cp_n = 0;
     uint8_t *hook = slurp(path, HOOK_MAX, &n);
-    if (!hook) return -1;
+    if (!hook) return SDR_LOAD_REJECTED;
     n = (n + 3) & ~(size_t)3;
     /* Optional companion CP hook next to radio_hook.bin */
     uint8_t *cp = NULL;
@@ -402,7 +403,13 @@ int radio_load(const char *path, const volatile int *stop) {
         }
     }
     g_stop = stop;
-    if (n < HOOK_MIN) { free(hook); free(cp); return fail("%s is no hook", path); }
+    if (n < HOOK_MIN || stopped()) {
+        if (n < HOOK_MIN) fail("%s is no hook", path);
+        free(hook);
+        free(cp);
+        g_stop = NULL;
+        return SDR_LOAD_REJECTED;
+    }
     if (agent(0, AGENT_MS) < 0) { free(hook); free(cp); return fail("the stock service does not stop"); }   /* radio_stock() follows */
     int r = reset(2000) < 0 ? -1 : start_with(hook, n, cp, cp_n), fd = -1;
     if (r == START_RETRY_NO_CP && !stopped())

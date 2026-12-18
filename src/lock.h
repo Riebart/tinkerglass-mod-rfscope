@@ -13,6 +13,9 @@
 #define SDR_LOCK_ARMED  (-2)
 #define SDR_LOCK_ERR    (-3)
 
+/* Loader rejected startup before attempting any radio or service change. */
+#define SDR_LOAD_REJECTED (-4)
+
 typedef struct {
     int fd;
     char path[300];
