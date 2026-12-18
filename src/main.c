@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * main.c — On-device entry point for tinkerglass-mod-sdr (riebart_sdr).
+ * main.c — On-device entry point for tinkerglass-mod-rfscope (riebart_rfscope).
  *   - Decoupled 2-thread architecture:
  *       * UI + Input thread (main): runs at ~60 Hz on tg_ui_key(16), handles joystick/OK/BACK,
  *         IMU yaw, spectrum/waterfall rendering, and pushes UI config changes via sdr_shared_t.
@@ -70,6 +70,7 @@ typedef struct {
     pthread_mutex_t mu;
     const volatile int *ext_stop;
     int             stop;
+    int             rf_failed;
 
     /* UI -> RF config */
     sdr_mode_t      mode;
@@ -308,8 +309,10 @@ static void *rf_thread_fn(void *arg)
     sdr_shared_t *sh = (sdr_shared_t *)arg;
 
     radio_park(2000, sh->ext_stop);
-    if (rf_should_stop(sh) || radio_open() != 0) {
+    if (rf_should_stop(sh)) return NULL;
+    if (radio_open() != 0) {
         fprintf(stderr, "sdr: radio_open failed in rf_thread\n");
+        __atomic_store_n(&sh->rf_failed, 1, __ATOMIC_RELEASE);
         return NULL;
     }
 
@@ -382,18 +385,32 @@ static void *rf_thread_fn(void *arg)
             }
             if (streaming_live) {
                 int clipped = 0, used_gain = cap.tuned_gain_db;
+                int cap_rc = -1;
                 if (gain == SDR_GAIN_AUTO) {
                     uint16_t pk = 0;
-                    if (sparrow_capture_cb(&cap, cap.tuned_gain_db, win_dbm, &pk) == 0) {
+                    cap_rc = sparrow_capture_cb(&cap, cap.tuned_gain_db, win_dbm, &pk);
+                    if (cap_rc == 0) {
                         if (pk > SDR_CLIP_PEAK) any_clip = 1;
                         map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
                                            span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
                     }
-                } else if (sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
-                                                  win_dbm, &clipped, &used_gain) == 0) {
-                    if (clipped) any_clip = 1;
-                    map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
-                                       span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                } else {
+                    cap_rc = sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
+                                                    win_dbm, &clipped, &used_gain);
+                    if (cap_rc == 0) {
+                        if (clipped) any_clip = 1;
+                        map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
+                                           span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                    }
+                }
+                if (cap_rc != 0) {
+                    radio_stats_t rst;
+                    radio_stats(&rst);
+                    if (rst.failed) {
+                        radio_stop();
+                        streaming_live = 0;
+                        usleep(250000);
+                    }
                 }
             }
             float ms_swp = (float)(now_us() - t_swp0) * 1e-3f;
@@ -780,7 +797,16 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     reset_trace(sh.live_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
     pthread_t rf_th;
-    int rf_ok = (pthread_create(&rf_th, NULL, rf_thread_fn, &sh) == 0);
+    if (pthread_create(&rf_th, NULL, rf_thread_fn, &sh) != 0) {
+        fprintf(stderr, "sdr: failed to create rf_thread\n");
+        pthread_mutex_destroy(&sh.mu);
+        sdr_wf_free(&wf);
+#ifndef TG_HOST
+        if (g_hub >= 0) tg_hub_close(g_hub);
+        tg_ui_close(g_ui);
+#endif
+        return 1;
+    }
 
     sdr_df_t df;
     sdr_df_init(&df);
@@ -799,8 +825,13 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     int last_key = 0;
 #endif
     int quit = 0;
+    int rc = 0;
 
     while (!*stop && !quit) {
+        if (__atomic_load_n(&sh.rf_failed, __ATOMIC_ACQUIRE)) {
+            rc = 1;
+            break;
+        }
 #ifndef TG_HOST
         if (g_hub >= 0) {
             tg_hub_msg m;
@@ -916,14 +947,14 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     }
 
     __atomic_store_n(&sh.stop, 1, __ATOMIC_RELEASE);
-    if (rf_ok) pthread_join(rf_th, NULL);
+    pthread_join(rf_th, NULL);
     pthread_mutex_destroy(&sh.mu);
     sdr_wf_free(&wf);
 #ifndef TG_HOST
     if (g_hub >= 0) tg_hub_close(g_hub);
     tg_ui_close(g_ui);
 #endif
-    return 0;
+    return rc;
 }
 
 int main(void)

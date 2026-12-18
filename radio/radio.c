@@ -95,14 +95,22 @@ static int command(uint32_t cmd, uint32_t a0, uint32_t *status) {
     return 0;
 }
 
-static int read_word(uint32_t addr, uint32_t *v) {
+static int read_word_tmo(uint32_t addr, uint32_t *v, unsigned ms) {
     const req_t q = { MAGIC, CMD_READ, { addr, 4, 0, 0 } };
     uint8_t b[1024];
-    if (bulk(R.ep_out, (void *)&q, sizeof q, 1000) != (int)sizeof q) return -1;
-    if (bulk(R.ep_in, b, sizeof b, 3000) != (int)sizeof(rsp_t)) return -1;
-    if (bulk(R.ep_in, b, sizeof b, 3000) != 4) return -1;
+    unsigned out_ms = ms < 1000u ? ms : 1000u;
+    unsigned in_ms  = ms < 3000u ? ms : 3000u;
+    if (out_ms == 0) out_ms = 1u;
+    if (in_ms  == 0) in_ms  = 1u;
+    if (bulk(R.ep_out, (void *)&q, sizeof q, out_ms) != (int)sizeof q) return -1;
+    if (bulk(R.ep_in, b, sizeof b, in_ms) != (int)sizeof(rsp_t)) return -1;
+    if (bulk(R.ep_in, b, sizeof b, in_ms) != 4) return -1;
     memcpy(v, b, 4);
     return 0;
+}
+
+static int read_word(uint32_t addr, uint32_t *v) {
+    return read_word_tmo(addr, v, 3000u);
 }
 
 static int endpoints(void) {
@@ -165,6 +173,13 @@ int radio_hooked(void) {
     return ok;
 }
 
+static unsigned rem_ms_until(uint64_t end) {
+    uint64_t now = now_us();
+    if (now >= end) return 0u;
+    uint64_t diff = (end - now + 999u) / 1000u;
+    return diff > 3000u ? 3000u : (unsigned)diff;
+}
+
 #define SCAN_CH    0x71286ab0u
 #define SCAN_STOCK 0x00040a00u
 #define TUNED      0x71248f7cu
@@ -179,10 +194,23 @@ int radio_park(int wait_ms, const volatile int *stop) {
         R.hasty = 0;
         if (!ok) { usleep(5000); continue; }
         uint32_t v;
-        while (!there && !(stop && *stop) && now_us() < end && read_word(SCAN_CH, &v) == 0) {
+        while (!there && !(stop && *stop)) {
+            unsigned rem = rem_ms_until(end);
+            if (rem == 0u || read_word_tmo(SCAN_CH, &v, rem) != 0) break;
             rsp_t r;
-            if (v == SCAN_STOCK && (bulk(R.ep_out, (void *)&m, sizeof m, 1000) != (int)sizeof m || bulk(R.ep_in, &r, sizeof r, 3000) != (int)sizeof r)) break;
-            if (v == m.w[0][1] && read_word(TUNED, &v) == 0) there = (v & 0xffffu) == PARK;
+            if (v == SCAN_STOCK) {
+                if ((stop && *stop) || (rem = rem_ms_until(end)) == 0u) break;
+                unsigned out_ms = rem < 1000u ? rem : 1000u;
+                if (bulk(R.ep_out, (void *)&m, sizeof m, out_ms) != (int)sizeof m) break;
+                if ((rem = rem_ms_until(end)) == 0u) break;
+                if (bulk(R.ep_in, &r, sizeof r, rem) != (int)sizeof r) break;
+            }
+            if (v == m.w[0][1]) {
+                if ((stop && *stop) || (rem = rem_ms_until(end)) == 0u) break;
+                if (read_word_tmo(TUNED, &v, rem) == 0 && !(stop && *stop) && now_us() < end) {
+                    there = (v & 0xffffu) == PARK;
+                }
+            }
             usleep(200);
         }
         close(R.fd);
@@ -202,7 +230,7 @@ int radio_ready(void) {
 }
 
 static void release(void) {
-    close(R.fd); R.fd = -1;
+    if (R.fd >= 0) { close(R.fd); R.fd = -1; }
     free(R.buf); free(R.ring);
     R.buf = NULL; R.ring = NULL;
 }
@@ -232,7 +260,7 @@ int radio_open(void) {
 
 int radio_tune(int mhz) {
     uint32_t st = 1;
-    if (mhz < 5470 || mhz > 5969) return -1;
+    if (R.fd < 0 || mhz < 5470 || mhz > 5969) return -1;
     if (R.gain_ok && R.gain_want != R.gain_now) {
         if (gain_set_idle(R.gain_want) < 0) return -1;
         R.gain_now = R.gain_want;
@@ -287,10 +315,13 @@ static struct usbdevfs_urb *reap(int ms) {
     }
 }
 
-static void queue_stop(void) {
+/* Returns 0 if every discarded URB was reaped cleanly, -1 if unreaped URBs remain. */
+static int queue_stop(void) {
+    if (R.fd < 0) return -1;
     for (int i = 0; i < URBS; i++) ioctl(R.fd, USBDEVFS_DISCARDURB, &R.in[i]);
     if (R.out_busy) ioctl(R.fd, USBDEVFS_DISCARDURB, &g_out);
     while ((R.queued > 0 || R.out_busy) && reap(500)) { }
+    return (R.queued == 0 && !R.out_busy) ? 0 : -1;
 }
 
 static int ask(const req_t *q) {
@@ -466,6 +497,7 @@ void radio_gain_again(int db) {
 }
 
 static int stream(void) {
+    if (R.fd < 0) return -1;
     R.head = R.off = R.len = 0; R.pos = 0; R.run++; R.have = R.queued = R.out_busy = 0;
     for (unsigned i = 0; i < URBS; i++) if (submit_in(i) < 0) return -1;
     req_t q = R.first, more = R.first, last = R.first;
@@ -500,8 +532,13 @@ static void *reader(void *arg) {
     for (int tries = 0;; tries++) {
         const uint32_t before = R.st.frames;
         const int r = stream();
-        queue_stop();
-        if (r == 0) break;
+        const int drained = (queue_stop() == 0);
+        if (!drained && R.fd >= 0) {
+            /* Retire fd so unreaped pre-reset completions cannot leak into a restarted stream. */
+            close(R.fd);
+            R.fd = -1;
+        }
+        if (r == 0 && drained) break;
         if (R.st.frames - before > 500) tries = 0;
         const int over = __atomic_load_n(&R.stop, __ATOMIC_ACQUIRE) || tries >= 3;
         pthread_mutex_lock(&R.mu);
@@ -511,6 +548,12 @@ static void *reader(void *arg) {
         pthread_mutex_unlock(&R.mu);
         if (over) break;
         usleep(300000);
+        if (R.fd < 0 && attach(1) < 0) {
+            pthread_mutex_lock(&R.mu);
+            R.st.failed = 1;
+            pthread_mutex_unlock(&R.mu);
+            break;
+        }
         uint8_t junk[16384];
         while (bulk(R.ep_in, junk, sizeof junk, 50) > 0) { }
     }
@@ -521,6 +564,7 @@ static void *reader(void *arg) {
 }
 
 int radio_start_chunk(int antennas, uint32_t flags, uint32_t chunk_frames) {
+    if (R.fd < 0) return -1;
     if (chunk_frames == 0 || chunk_frames > CHUNK) chunk_frames = CHUNK;
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
@@ -573,7 +617,9 @@ void radio_stop(void) {
 void radio_close(void) {
     if (R.fd < 0) return;
     radio_stop();
-    if (R.gain_ok && gain_set_idle(RADIO_GAIN_NONE) < 0) fprintf(stderr, "radio: the stock gains were not restored\n");
-    if (command(CMD_TUNE, PARK, NULL) < 0) fprintf(stderr, "radio: its search did not leave the channel\n");
+    if (R.fd >= 0) {
+        if (R.gain_ok && gain_set_idle(RADIO_GAIN_NONE) < 0) fprintf(stderr, "radio: the stock gains were not restored\n");
+        if (command(CMD_TUNE, PARK, NULL) < 0) fprintf(stderr, "radio: its search did not leave the channel\n");
+    }
     release();
 }
