@@ -86,6 +86,8 @@ typedef struct {
 
     /* RF -> UI live snapshot */
     float           live_dbm[SDR_DISP_BINS];
+    float           snap_lo_mhz;
+    float           snap_hi_mhz;
     float           ant_dbm[4];
     uint32_t        hw_pwr[4];
     int             hw_pwr_valid;
@@ -437,6 +439,8 @@ static void *rf_thread_fn(void *arg)
             float ms_swp = (float)(now_us() - t_swp0) * 1e-3f;
             pthread_mutex_lock(&sh->mu);
             memcpy(sh->live_dbm, local_live, sizeof local_live);
+            sh->snap_lo_mhz = win_lo;
+            sh->snap_hi_mhz = win_hi;
             memcpy(sh->ant_dbm, cap.last_ant_dbm, sizeof sh->ant_dbm);
             if (actx.valid) {
                 memcpy(sh->hw_pwr, actx.last_pwr, sizeof sh->hw_pwr);
@@ -502,6 +506,8 @@ static void *rf_thread_fn(void *arg)
                 pthread_mutex_lock(&sh->mu);
                 if (sh->cfg_gen == gen) {
                     memcpy(sh->live_dbm, local_live, sizeof local_live);
+                    sh->snap_lo_mhz = win_lo;
+                    sh->snap_hi_mhz = win_hi;
                     memcpy(sh->ant_dbm, cap.last_ant_dbm, sizeof sh->ant_dbm);
                     if (pwr_ok) {
                         memcpy(sh->hw_pwr, step_pwr, sizeof sh->hw_pwr);
@@ -807,14 +813,16 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     sdr_shared_t sh;
     memset(&sh, 0, sizeof sh);
     pthread_mutex_init(&sh.mu, NULL);
-    sh.ext_stop   = stop;
-    sh.mode       = ui.mode;
-    sh.span       = ui.span;
-    sh.gain       = ui.gain;
-    sh.win_lo_mhz = ui.win_lo_mhz;
-    sh.win_hi_mhz = ui.win_hi_mhz;
-    sh.center_mhz = ui.center_mhz;
-    sh.ant_mode   = ui.ant_mode;
+    sh.ext_stop    = stop;
+    sh.mode        = ui.mode;
+    sh.span        = ui.span;
+    sh.gain        = ui.gain;
+    sh.win_lo_mhz  = ui.win_lo_mhz;
+    sh.win_hi_mhz  = ui.win_hi_mhz;
+    sh.snap_lo_mhz = ui.win_lo_mhz;
+    sh.snap_hi_mhz = ui.win_hi_mhz;
+    sh.center_mhz  = ui.center_mhz;
+    sh.ant_mode    = ui.ant_mode;
     reset_trace(sh.live_dbm, SDR_DISP_BINS, SDR_DB_MIN_DEF);
 
     pthread_t rf_th;
@@ -890,6 +898,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         int hw_pwr_valid = 0, hw_gain_db = 0;
         int any_clip = 0;
         uint32_t seq = 0;
+        float snap_lo = ui.win_lo_mhz, snap_hi = ui.win_hi_mhz;
 #ifndef TG_HOST
         float sweep_frac = 0.0f, ms_tune = 0.0f, ms_cap = 0.0f, ms_fft = 0.0f, ms_stop = 0.0f, ms_sweep = 0.0f;
         uint32_t f_ok = 0, f_tmo = 0;
@@ -909,6 +918,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             sh.cfg_gen++;
         }
         memcpy(live_dbm, sh.live_dbm, sizeof live_dbm);
+        snap_lo = sh.snap_lo_mhz;
+        snap_hi = sh.snap_hi_mhz;
         memcpy(ant_dbm, sh.ant_dbm, sizeof ant_dbm);
         memcpy(hw_pwr, sh.hw_pwr, sizeof hw_pwr);
         hw_pwr_valid = sh.hw_pwr_valid;
@@ -941,7 +952,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 
         sdr_bench_result_t bench;
         sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
-                          ui.win_lo_mhz, ui.win_hi_mhz, ui.overlay, any_clip, &bench);
+                          snap_lo, snap_hi, ui.overlay, any_clip, &bench);
 
         if (hw_pwr_valid) {
             sdr_df_update_hw_pwr(&df, hw_pwr, hw_gain_db);

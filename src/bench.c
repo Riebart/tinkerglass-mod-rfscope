@@ -213,12 +213,17 @@ int sdr_bench_measure(const float *bins_dbm,
     if (tbl && tbl_n > 0) {
         sdr_chan_scan_t scans[64];
         int sc_n = 0;
+        const float win_span = win_hi_mhz - win_lo_mhz;
         for (int i = 0; i < tbl_n && sc_n < 64; i++) {
             float fc = tbl[i].center_mhz;
-            if (fc < win_lo_mhz || fc > win_hi_mhz) continue;
             float half = tbl[i].bw_mhz * 0.5f;
-            int b0 = (int)(((fc - half - win_lo_mhz) / (win_hi_mhz - win_lo_mhz)) * (float)(n_bins - 1));
-            int b1 = (int)(((fc + half - win_lo_mhz) / (win_hi_mhz - win_lo_mhz)) * (float)(n_bins - 1));
+            if (win_span >= tbl[i].bw_mhz) {
+                if (fc - half < win_lo_mhz || fc + half > win_hi_mhz) continue;
+            } else {
+                if (fc < win_lo_mhz || fc > win_hi_mhz) continue;
+            }
+            int b0 = (int)(((fc - half - win_lo_mhz) / win_span) * (float)(n_bins - 1));
+            int b1 = (int)(((fc + half - win_lo_mhz) / win_span) * (float)(n_bins - 1));
             if (b0 < 0) b0 = 0;
             if (b1 >= n_bins) b1 = n_bins - 1;
             if (b1 < b0) continue;
@@ -246,7 +251,16 @@ int sdr_bench_measure(const float *bins_dbm,
             sdr_rank_clean_channels(scans, sc_n);
             out->clean_ch_name   = scans[0].name;
             out->clean_ch_mhz    = (float)scans[0].freq_mhz;
+            for (int i = 0; i < tbl_n; i++) {
+                if (strcmp(tbl[i].name, scans[0].name) == 0) {
+                    out->clean_ch_mhz = tbl[i].center_mhz;
+                    break;
+                }
+            }
             out->clean_dirtiness = (float)scans[0].dirtiness;
+            if (sc_n == 1 && (float)scans[0].true_dbm > out->noise_floor_dbm) {
+                out->clean_dirtiness += (float)scans[0].true_dbm - out->noise_floor_dbm;
+            }
         }
     }
 
