@@ -45,12 +45,13 @@ int sdr_auto_gain_converge(void *ctx,
 
     for (int iter = 0; iter < 4; iter++) {
         if (!applied) {
-            if (set_gain(ctx, cur_g) != 0) break;
+            if (set_gain(ctx, cur_g) != 0) return -1;
             *io_gain_db = cur_g;
             applied = 1;
             if (sleep_ms) sleep_ms(ctx, 35);
         }
         double max_p = read_pwr(ctx);
+        if (max_p < 0.0) return -1;
         if (out_dbm) *out_dbm = sdr_power_to_true_dbm(max_p, cur_g, cfg->dbm_cal_offset);
         if (max_p >= cfg->win_lo && max_p <= cfg->win_hi) return 0;
 

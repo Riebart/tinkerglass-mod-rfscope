@@ -42,6 +42,7 @@
 #define SDR_DISP_BINS      512
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
 #define SDR_SETTLE_FRAMES  1
+#define SDR_GAIN_DRAIN_MAX 24
 #define SDR_AVG_FRAMES     3
 #define SDR_FRAME_TMO_MS   120
 #define SDR_SWEEP_STEP_MHZ 8.0f
@@ -52,6 +53,7 @@
 typedef struct {
     int       ant_idx;
     int       tuned_gain_db;
+    uint32_t  last_gain_epoch;
     sdr_fft_t fft;
     float     last_ant_dbm[4];
     uint32_t  frames_ok;
@@ -128,7 +130,7 @@ static int hw_agc_set_gain(void *vctx, int gain_db)
 static double hw_agc_read_pwr(void *vctx)
 {
     hw_agc_ctx_t *c = (hw_agc_ctx_t *)vctx;
-    if (radio_read_pwr(c->last_pwr) != 0) return 0.0;
+    if (radio_read_pwr(c->last_pwr) != 0) return -1.0;
     c->valid = 1;
     uint32_t mx = 0;
     for (int i = 0; i < 4; i++) {
@@ -214,15 +216,30 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     uint64_t t0 = now_us();
 
     if (gain_db != ctx->tuned_gain_db) {
+        uint32_t prev_epoch = ctx->last_gain_epoch;
         radio_gain_again(gain_db);
+        int settled = 0;
+        for (int s = 0; s < SDR_GAIN_DRAIN_MAX; s++) {
+            radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+            if (!f) { ctx->frames_tmo++; return -1; }
+            int match = (f->gain_epoch != prev_epoch && (f->gain == gain_db || f->gain == RADIO_GAIN_NONE));
+            if (match) {
+                ctx->last_gain_epoch = f->gain_epoch;
+                settled = 1;
+            }
+            radio_done();
+            if (settled) break;
+        }
+        if (!settled) return -1;
         ctx->tuned_gain_db = gain_db;
-    }
-
-    /* Discard SDR_SETTLE_FRAMES initial frame(s) to absorb residual RFIC unmute transient. */
-    for (int s = 0; s < SDR_SETTLE_FRAMES; s++) {
-        radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
-        if (!f) { ctx->frames_tmo++; return -1; }
-        radio_done();
+    } else {
+        /* Discard SDR_SETTLE_FRAMES initial frame(s) to absorb residual RFIC unmute transient. */
+        for (int s = 0; s < SDR_SETTLE_FRAMES; s++) {
+            radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+            if (!f) { ctx->frames_tmo++; return -1; }
+            ctx->last_gain_epoch = f->gain_epoch;
+            radio_done();
+        }
     }
 
     /* Average SDR_AVG_FRAMES consecutive frames (18 Welch 1024-pt segments) in linear power. */
@@ -240,10 +257,12 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
             if (got == 0) { ctx->frames_tmo++; return -1; }
             break;
         }
+        ctx->last_gain_epoch = f->gain_epoch;
         if (f->u.h.n >= SDR_FFT_N) {
             uint64_t tf0 = now_us();
             uint16_t pk = 0;
-            process_frame(ctx, f, gain_db, frame_dbm, &pk);
+            int eff_gain = (f->gain != RADIO_GAIN_NONE) ? f->gain : gain_db;
+            process_frame(ctx, f, eff_gain, frame_dbm, &pk);
             fft_us += now_us() - tf0;
             if (pk > max_pk) max_pk = pk;
             for (int i = 0; i < SDR_FFT_N; i++) {
@@ -328,6 +347,7 @@ static void *rf_thread_fn(void *arg)
     uint32_t last_gen = 0xffffffffu;
     int streaming_live = 0;
     int live_mhz = 0;
+    sdr_gain_mode_t live_gain_mode = SDR_GAIN_AUTO;
     int live_agc_gain = SDR_GAIN_HIGH_DB;
 
     while (!rf_should_stop(sh)) {
@@ -359,7 +379,7 @@ static void *rf_thread_fn(void *arg)
             float ms_tune = 0.0f;
             hw_agc_ctx_t actx = { .tune_mhz = target_mhz, .last_pwr = {0, 0, 0, 0}, .valid = 0 };
 
-            if (!streaming_live || live_mhz != target_mhz) {
+            if (!streaming_live || live_mhz != target_mhz || live_gain_mode != gain) {
                 if (streaming_live) { radio_stop(); streaming_live = 0; }
                 uint64_t tt = now_us();
                 int init_g = (gain == SDR_GAIN_LOW) ? SDR_GAIN_LOW_DB : SDR_GAIN_HIGH_DB;
@@ -378,6 +398,7 @@ static void *rf_thread_fn(void *arg)
                     if (radio_start(RADIO_ALL, SDR_IQ_FLAGS) == 0) {
                         streaming_live = 1;
                         live_mhz = target_mhz;
+                        live_gain_mode = gain;
                         cap.tuned_gain_db = init_g;
                     }
                 }
