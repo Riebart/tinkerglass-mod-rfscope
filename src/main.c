@@ -700,7 +700,8 @@ static void draw_quickbar(uint32_t *px, const sdr_ui_state_t *ui)
     snprintf(items[SDR_QB_OVERLAY],  sizeof items[0], "OVL:%s",  sdr_overlay_label(ui->overlay));
     snprintf(items[SDR_QB_REF],      sizeof items[0], "REF:%s",  ui->ref_frozen ? "ON" : "OFF");
     snprintf(items[SDR_QB_ZERO_HDG], sizeof items[0], "ZERO HDG");
-    snprintf(items[SDR_QB_ANT],      sizeof items[0], "ANT:%d",  ui->ant_mode);
+    if (ui->ant_mode == 0) snprintf(items[SDR_QB_ANT], sizeof items[0], "ANT:ALL");
+    else snprintf(items[SDR_QB_ANT], sizeof items[0], "ANT:%d", ui->ant_mode);
 
     const int scale = 2;
     const int char_w = 6 * scale;

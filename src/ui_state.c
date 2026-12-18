@@ -110,6 +110,8 @@ int sdr_ui_handle_key(sdr_ui_state_t *s, sdr_key_t k)
         if (s->span != SDR_SPAN_FULL) {
             s->span = SDR_SPAN_FULL;
             s->peak_reset_req = 1;
+            s->ref_frozen = 0;
+            s->ref_capture_req = 0;
             sdr_ui_update_window(s);
             return 0;
         }
@@ -121,6 +123,8 @@ int sdr_ui_handle_key(sdr_ui_state_t *s, sdr_key_t k)
             s->span = (sdr_span_t)(s->span + 1);
             s->center_mhz = s->cursor_mhz;
             s->peak_reset_req = 1;
+            s->ref_frozen = 0;
+            s->ref_capture_req = 0;
             sdr_ui_update_window(s);
         }
         return 0;
@@ -130,6 +134,8 @@ int sdr_ui_handle_key(sdr_ui_state_t *s, sdr_key_t k)
         if (s->span > SDR_SPAN_FULL) {
             s->span = (sdr_span_t)(s->span - 1);
             s->peak_reset_req = 1;
+            s->ref_frozen = 0;
+            s->ref_capture_req = 0;
             sdr_ui_update_window(s);
         }
         return 0;
