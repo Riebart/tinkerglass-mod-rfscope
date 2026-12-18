@@ -494,7 +494,10 @@ static void *rf_thread_fn(void *arg)
                 if (radio_tune(tune_mhz) != 0) continue;
                 uint32_t step_pwr[4] = {0, 0, 0, 0};
                 int pwr_ok = (mode == SDR_MODE_DF && radio_read_pwr(step_pwr) == 0);
-                if (radio_start_chunk(RADIO_ALL, SDR_IQ_FLAGS, SDR_SWEEP_CHUNK) != 0) continue;
+                int rc_start = (gain == SDR_GAIN_HDR)
+                    ? radio_start(RADIO_ALL, SDR_IQ_FLAGS)
+                    : radio_start_chunk(RADIO_ALL, SDR_IQ_FLAGS, SDR_SWEEP_CHUNK);
+                if (rc_start != 0) continue;
                 float ms_tune = (float)(now_us() - tt) * 1e-3f;
                 cap.tuned_gain_db = init_g;
 
