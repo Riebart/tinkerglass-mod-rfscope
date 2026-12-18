@@ -790,7 +790,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     (void)ctx;
 
 #ifndef TG_HOST
-    tg_ui *g_ui = tg_ui_open("riebart_sdr");
+    tg_ui *g_ui = tg_ui_open("riebart_rfscope");
     if (!g_ui) {
         fprintf(stderr, "sdr: tg_ui_open failed\n");
         return 1;
@@ -799,7 +799,7 @@ static int sdr_worker(const volatile int *stop, void *ctx)
     {
         int st = 0;
         tg_hub_welcome w;
-        g_hub = tg_hub_open("riebart_sdr", &w, &st);
+        g_hub = tg_hub_open("riebart_rfscope", &w, &st);
         if (g_hub >= 0 && tg_hub_subscribe(g_hub, TG_HUB_TOPIC_IMU) != TG_HUB_OK) {
             tg_hub_close(g_hub);
             g_hub = -1;

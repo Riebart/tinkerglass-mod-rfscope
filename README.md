@@ -1,10 +1,10 @@
-# tinkerglass-mod-sdr
+# tinkerglass-mod-rfscope
 
 Standalone 5.8 GHz SDR / RF Analyzer mod for DJI Goggles 3 (`zv902`, firmware `1.0.1600`) built on the [Tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform.
 
 ## Overview
 
-`tinkerglass-mod-sdr` turns the goggles' built-in Sparrow2 5.8 GHz radio (`5470–5969 MHz`) into a portable RF diagnostic instrument for both analog and O4/digital pilots:
+`tinkerglass-mod-rfscope` turns the goggles' built-in Sparrow2 5.8 GHz radio (`5470–5969 MHz`) into a portable RF diagnostic instrument for both analog and O4/digital pilots:
 
 - **Spectrum + Waterfall (Site Monitor):** Full-screen 1920x1080 FFT trace with peak-hold, Analog/O4/Wi-Fi channel overlays, and a scrolling time-frequency waterfall to catch bursty interference.
 - **Bench / RF Alignment Mode:** Lock onto a channel (such as Race8 at 5917 MHz) to check carrier center-frequency offset, ADC overload, and compare VTX/antenna combos against a frozen reference trace.
@@ -25,7 +25,7 @@ Standalone 5.8 GHz SDR / RF Analyzer mod for DJI Goggles 3 (`zv902`, firmware `1
 - [`docs/DESIGN-GOALS.md`](docs/DESIGN-GOALS.md) — Design rationale, non-goals, and architectural boundaries.
 - [`docs/UX-SPEC.md`](docs/UX-SPEC.md) — Screen modes and 5-way joystick controls.
 - [`docs/TESTING.md`](docs/TESTING.md) — Host unit-test strategy and on-device bench verification checklist.
-- **Implementation Plan:** Tracked in this repository's [GitHub Issues](https://github.com/riebart/tinkerglass-mod-sdr/issues).
+- **Implementation Plan:** Tracked in this repository's [GitHub Issues](https://github.com/Riebart/tinkerglass-mod-rfscope/issues).
 
 ## Building
 
