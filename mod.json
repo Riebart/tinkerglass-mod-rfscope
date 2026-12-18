@@ -18,6 +18,13 @@
     "source": "https://github.com/Riebart/tinkerglass-mod-rfscope",
     "issues": "https://github.com/Riebart/tinkerglass-mod-rfscope/issues"
   },
+  "images": [
+    "screenshots/main_page.png",
+    "screenshots/max_hold_and_scan.png",
+    "screenshots/r8_analog.png",
+    "screenshots/r8_analog_on_off.png",
+    "screenshots/r8_full_zoom.png"
+  ],
   "platforms": {
     "zv902": "1.0.1600"
   },
