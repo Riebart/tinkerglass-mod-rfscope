@@ -42,7 +42,7 @@
 #define SDR_DISP_BINS      512
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
 #define SDR_SETTLE_FRAMES  1
-#define SDR_GAIN_DRAIN_MAX 24
+#define SDR_GAIN_DRAIN_MAX 256
 #define SDR_AVG_FRAMES     3
 #define SDR_FRAME_TMO_MS   120
 #define SDR_SWEEP_STEP_MHZ 8.0f
@@ -494,7 +494,7 @@ static void *rf_thread_fn(void *arg)
                 if (radio_tune(tune_mhz) != 0) continue;
                 uint32_t step_pwr[4] = {0, 0, 0, 0};
                 int pwr_ok = (mode == SDR_MODE_DF && radio_read_pwr(step_pwr) == 0);
-                int rc_start = (gain == SDR_GAIN_HDR)
+                int rc_start = (gain == SDR_GAIN_HDR || gain == SDR_GAIN_AUTO)
                     ? radio_start(RADIO_ALL, SDR_IQ_FLAGS)
                     : radio_start_chunk(RADIO_ALL, SDR_IQ_FLAGS, SDR_SWEEP_CHUNK);
                 if (rc_start != 0) continue;
