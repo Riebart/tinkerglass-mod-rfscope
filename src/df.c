@@ -10,8 +10,9 @@
 
 static float wrap360(float deg)
 {
-    while (deg < 0.0f) deg += 360.0f;
-    while (deg >= 360.0f) deg -= 360.0f;
+    if (!isfinite(deg)) return 0.0f;
+    deg = fmodf(deg, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
     return deg;
 }
 

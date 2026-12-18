@@ -157,17 +157,25 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
     if (fmt == IQP_FMT_IQ8X4) {
         static int8_t iq_buf[4096 * 2];
         size_t n_samp = f->u.h.n;
+        if (n_samp == 0u) return;
         if (n_samp > 4096u) n_samp = 4096u;
-        int ant = ctx->ant_idx & 3;
         const int8_t *src = (const int8_t *)payload;
         double sum_p[4] = { 0.0, 0.0, 0.0, 0.0 };
-        int32_t dc_i = 0, dc_q = 0;
         for (size_t i = 0; i < n_samp; i++) {
             for (int a = 0; a < 4; a++) {
                 int ii = src[8 * i + 2 * a];
                 int qq = src[8 * i + 2 * a + 1];
                 sum_p[a] += (double)(ii * ii + qq * qq);
             }
+        }
+        int ant = (ctx->ant_idx >= 0 && ctx->ant_idx < 4) ? ctx->ant_idx : 0;
+        if (ctx->ant_idx < 0) {
+            for (int a = 1; a < 4; a++) {
+                if (sum_p[a] > sum_p[ant]) ant = a;
+            }
+        }
+        int32_t dc_i = 0, dc_q = 0;
+        for (size_t i = 0; i < n_samp; i++) {
             int ai = src[8 * i + 2 * ant];
             int aq = src[8 * i + 2 * ant + 1];
             dc_i += ai;
@@ -176,8 +184,8 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
             iq_buf[2 * i + 1] = (int8_t)aq;
         }
         /* Full-frame DC offset removal across all ~3966 samples before Welch FFT. */
-        int mean_i = (n_samp > 0) ? (int)(dc_i / (int32_t)n_samp) : 0;
-        int mean_q = (n_samp > 0) ? (int)(dc_q / (int32_t)n_samp) : 0;
+        int mean_i = (int)(dc_i / (int32_t)n_samp);
+        int mean_q = (int)(dc_q / (int32_t)n_samp);
         if (mean_i != 0 || mean_q != 0) {
             for (size_t i = 0; i < n_samp; i++) {
                 int vi = (int)iq_buf[2 * i] - mean_i;
@@ -369,7 +377,7 @@ static void *rf_thread_fn(void *arg)
             last_gen = gen;
         }
 
-        cap.ant_idx = (ant_mod >= 1 && ant_mod <= 4) ? (ant_mod - 1) : 0;
+        cap.ant_idx = (ant_mod >= 1 && ant_mod <= 4) ? (ant_mod - 1) : -1;
         float span_mhz = win_hi - win_lo;
         if (span_mhz < 8.0f) span_mhz = 8.0f;
 
@@ -938,7 +946,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
 #endif
         pthread_mutex_unlock(&sh.mu);
 
-        if (seq != last_seq) {
+        int new_sweep = (seq != last_seq);
+        if (new_sweep) {
             last_seq = seq;
             for (int i = 0; i < SDR_DISP_BINS; i++) {
                 if (live_dbm[i] > peak_dbm[i]) peak_dbm[i] = live_dbm[i];
@@ -961,7 +970,8 @@ static int sdr_worker(const volatile int *stop, void *ctx)
         }
         if (ui.mode == SDR_MODE_DF) {
             float hdg = sdr_df_heading_deg(&df, raw_yaw_deg);
-            sdr_df_update_polar(&df, hdg, bench.peak_dbm);
+            if (new_sweep) sdr_df_update_polar(&df, hdg, bench.peak_dbm);
+            else df.heading_deg = hdg;
         }
 
 #ifndef TG_HOST
