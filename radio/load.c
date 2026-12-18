@@ -273,6 +273,8 @@ static int power_on(const char *pin) {
 }
 
 static int reset(int ms) {
+    char old_path[64];
+    const int had_old = usb_find(0x2ca3, 0x1020, old_path);
     int fd = open(RESET, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return fail("%s: %s", RESET, strerror(errno));
     int ok = write(fd, "0", 1) == 1;
@@ -280,10 +282,16 @@ static int reset(int ms) {
     usleep(20000);
     ok &= write(fd, "1", 1) == 1;
     close(fd);
-    /* the kernel notices a little later; until then the old device is still listed */
+    if (!ok) return fail("reset GPIO write failed");
+    if (!had_old) return 0;
+    /* Wait for the old 2ca3:1020 enumeration to disappear or be replaced by a new devnum. */
     char path[64];
-    for (int i = 0; i < ms / 20 && usb_find(0x2ca3, 0x1020, path); i++) usleep(20000);
-    return ok ? 0 : -1;
+    const uint64_t end = now_us() + (uint64_t)ms * 1000u;
+    do {
+        if (!usb_find(0x2ca3, 0x1020, path) || strcmp(path, old_path) != 0) return 0;
+        usleep(20000);
+    } while (now_us() < end);
+    return fail("old USB enumeration (%s) did not clear after reset", old_path);
 }
 
 #define START_RETRY_NO_CP (-2)
