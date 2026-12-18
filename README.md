@@ -1,15 +1,26 @@
-# tinkerglass-mod-rfscope
+# rfscope (`tinkerglass-mod-rfscope`)
 
-Standalone 5.8 GHz SDR / RF Analyzer mod for DJI Goggles 3 (`zv902`, firmware `1.0.1600`) built on the [Tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform.
+**Turn your DJI Goggles 3 into a standalone 5.8 GHz spectrum analyzer, waterfall monitor, RF bench tool, and 360° direction finder—no external receiver or laptop required.**
 
-## Overview
+Built on the [Tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform for DJI Goggles 3 (`zv902`, firmware `1.0.1600`), `rfscope` taps directly into the goggles' built-in Sparrow2 5.8 GHz radio (`5470–5969 MHz`) and 100 Hz head-tracking IMU for real-time site surveys, VTX bench alignment, and interference hunting right inside the headset.
 
-`tinkerglass-mod-rfscope` turns the goggles' built-in Sparrow2 5.8 GHz radio (`5470–5969 MHz`) into a portable RF diagnostic instrument for both analog and O4/digital pilots:
+![rfscope full-band 5.8 GHz spectrum and waterfall](screenshots/main_page.png)
 
-- **Spectrum + Waterfall (Site Monitor):** Full-screen 1920x1080 FFT trace with peak-hold, Analog/O4/Wi-Fi channel overlays, and a scrolling time-frequency waterfall to catch bursty interference.
-- **Bench / RF Alignment Mode:** Lock onto a channel (such as Race8 at 5917 MHz) to check carrier center-frequency offset, ADC overload, and compare VTX/antenna combos against a frozen reference trace.
-- **IMU-Assisted Direction Finder (DF):** Fast single-frequency updates using all four Sparrow2 antennas (`IQP_FMT_IQ8X4`) combined with 100 Hz head yaw from `core.hub` (`tg_hub.h`) to paint a 360-degree RF direction heatmap.
-- **Selectable Gain & HDR Bracketing:** Choose `Low`, `High`, `Auto`, or `HDR` (exposure-bracketed dual-gain sweeps stitched into ~70–80 dB effective dynamic range).
+## Screenshots
+
+| Full-band scan & peak hold | Analog VTX on Race8 (5917 MHz) |
+|---|---|
+| ![Peak-hold and band scan](screenshots/max_hold_and_scan.png) | ![Race8 analog VTX carrier](screenshots/r8_analog.png) |
+| **VTX power on/off waterfall history** | **Live narrowband zoom on Race8** |
+| ![Race8 analog VTX toggling on and off](screenshots/r8_analog_on_off.png) | ![Full live zoom on Race8](screenshots/r8_full_zoom.png) |
+
+## Key Features
+
+- **Spectrum + Waterfall (Site Monitor):** Full-screen 1920×1080 Welch FFT trace with peak-hold, Analog/O4/Wi-Fi channel overlays, cleanest-channel readout, and a scrolling time-frequency waterfall to catch bursty interference.
+- **Bench / RF Alignment Mode:** Lock onto a channel (such as Race8 at 5917 MHz) to inspect carrier center-frequency offset, ADC overload, and compare VTX or antenna setups against a frozen reference trace.
+- **IMU-Assisted Direction Finder (DF):** Streams all four Sparrow2 antennas (`IQP_FMT_IQ8X4`) alongside 100 Hz head yaw from `core.hub` (`tg_hub.h`) to paint a 360° polar RSSI heatmap and strongest-antenna bar graph.
+- **Selectable Gain & HDR Bracketing:** Switch between `Low`, `High`, `Auto` (hardware RXDFE AGC), and `HDR` (exposure-bracketed dual-gain sweeps stitched into ~70–80 dB effective dynamic range).
+- **5-Way Joystick UX:** Pan cursor (`LEFT`/`RIGHT`), zoom spans (`UP`/`DOWN` across `Full 495M`, `Common 300M`, `Focus ±40M`, and `Live ±4M`), open the quickbar (`OK`), and exit cleanly (`BACK`).
 
 ## Safety Guarantees
 
