@@ -1,74 +1,51 @@
-# Template (`template`)
+# rfscope (`tinkerglass-mod-rfscope`)
 
-A minimal standalone [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod to use as a starting point for your own mods.
+**Turn your DJI Goggles 3 into a standalone 5.8 GHz spectrum analyzer, waterfall monitor, RF bench tool, and 360° direction finder—no external receiver or laptop required.**
 
-It demonstrates:
-- reading a setting from `config/<id>.conf` (`watch_opens`),
-- interposing a libc function (`open`) safely inside `dji_glasses`,
-- adding a menu entry with a C callback via `core.menu`,
-- publishing live status to the goggles' Home screen and mod page (`home`, `page`, `tg_status_store`).
+Built on the [Tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform for DJI Goggles 3 (`zv902`, firmware `1.0.1600`), `rfscope` taps directly into the goggles' built-in Sparrow2 5.8 GHz radio (`5470–5969 MHz`) and 100 Hz head-tracking IMU for real-time site surveys, VTX bench alignment, and interference hunting right inside the headset.
 
-## Starting a new mod
+![rfscope full-band 5.8 GHz spectrum and waterfall](screenshots/main_page.png)
 
-1. Create your own GitHub repository from this template (**Use this template** → **Create a new repository**). Naming it `tinkerglass-mod-<name>` is a convention; the mod ID comes from `mod.json`.
-2. Update [`mod.json`](mod.json) and [`template.c`](template.c):
-   - Set `"id"` (2–32 lowercase characters `[a-z0-9_]`; use `<owner>_<name>` for third-party mods to avoid ID collisions) and update `TG_MOD("<id>")` in `template.c` to match.
-   - Update `"name"`, `"version"` (e.g. `"0.1.0"`), `"summary"`, `"description"`, `"authors"`, `"capabilities"`, `"maturity"` (`"alpha"`, `"beta"`, or `"stable"`), and `"links"`.
-   - Set `"platforms"` to the DJI platform IDs and SemVer firmware ranges your mod supports (without leading zeros, e.g. `"zv902": "1.0.1600"` for `01.00.1600`).
-   - Add `"images"` (relative screenshot paths) or `"web": { "panel": "web/Panel.svelte" }` if your mod ships screenshots or a custom web panel.
-   - Replace or update `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES` for your own project and dependencies.
+## Screenshots
 
-## Developing and testing locally
+| Full-band scan & peak hold | Analog VTX on Race8 (5917 MHz) |
+|---|---|
+| ![Peak-hold and band scan](screenshots/max_hold_and_scan.png) | ![Race8 analog VTX carrier](screenshots/r8_analog.png) |
+| **VTX power on/off waterfall history** | **Live narrowband zoom on Race8** |
+| ![Race8 analog VTX toggling on and off](screenshots/r8_analog_on_off.png) | ![Full live zoom on Race8](screenshots/r8_full_zoom.png) |
 
-Clone the [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform repository (requires Node ≥ 24, pnpm, and Android NDK r25+) and place your mod checkout under `mods-external/`:
+## Key Features
+
+- **Spectrum + Waterfall (Site Monitor):** Full-screen 1920×1080 Welch FFT trace with peak-hold, Analog/O4/Wi-Fi channel overlays, cleanest-channel readout, and a scrolling time-frequency waterfall to catch bursty interference.
+- **Bench / RF Alignment Mode:** Lock onto a channel (such as Race8 at 5917 MHz) to inspect carrier center-frequency offset, ADC overload, and compare VTX or antenna setups against a frozen reference trace.
+- **IMU-Assisted Direction Finder (DF):** Streams all four Sparrow2 antennas (`IQP_FMT_IQ8X4`) alongside 100 Hz head yaw from `core.hub` (`tg_hub.h`) to paint a 360° polar RSSI heatmap and strongest-antenna bar graph.
+- **Selectable Gain & HDR Bracketing:** Switch between `Low`, `High`, `Auto` (hardware RXDFE AGC), and `HDR` (exposure-bracketed dual-gain sweeps stitched into ~70–80 dB effective dynamic range).
+- **5-Way Joystick UX:** Pan cursor (`LEFT`/`RIGHT`), zoom spans (`UP`/`DOWN` across `Full 495M`, `Common 300M`, `Focus ±40M`, and `Live ±4M`), open the quickbar (`OK`), and exit cleanly (`BACK`).
+
+## Safety Guarantees
+
+- **On-demand only:** Runs as a foreground app with no persistent background daemon and no `dji_glasses` preload hooks.
+- **Shared radio mutex:** Acquires `<run>/radio/sparrow2.lock` (`flock`) before touching USB interface 10 so it never collides with `tinkerglass-mod-analog`.
+- **O4 armed-flight gate:** Refuses to take over Sparrow2 while an O4 aircraft is armed/flying.
+- **Clean stock restore:** Always restores DJI's stock O4 radio firmware on normal exit, signal, or crash.
+
+## Documentation & Roadmap
+
+- [`AGENTS.md`](AGENTS.md) — Entry point and rules for contributors and AI coding agents.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Radio lifecycle, FFT/HDR pipeline, IMU integration, and rendering.
+- [`docs/DESIGN-GOALS.md`](docs/DESIGN-GOALS.md) — Design rationale, non-goals, and architectural boundaries.
+- [`docs/UX-SPEC.md`](docs/UX-SPEC.md) — Screen modes and 5-way joystick controls.
+- [`docs/TESTING.md`](docs/TESTING.md) — Host unit-test strategy and on-device bench verification checklist.
+- **Implementation Plan:** Tracked in this repository's [GitHub Issues](https://github.com/Riebart/tinkerglass-mod-rfscope/issues).
+
+## Building
+
+From a sibling `tinkerglass` checkout:
 
 ```sh
-git clone https://github.com/tinkerglass-org/tinkerglass
-git clone https://github.com/<owner>/<your-mod-repo> tinkerglass/mods-external/<your_id>
-cd tinkerglass && pnpm install
+../tinkerglass/tg dev pack --dir="${PWD}"
 ```
 
-External checkouts in `mods-external/` are picked up automatically regardless of `maturity`:
+## License
 
-```sh
-./tg dev build                     # compile platform + local mods in mods-external/
-./tg dev push <your_id>            # RAM install on the goggles (gone after a reboot)
-./tg logs -f --mod <your_id>       # follow your mod's logs
-./tg web                           # local web app with live rebuilds of mods-external/
-```
-
-To build a standalone marketplace release archive (`out/tinkerglass-mod.zip`) locally:
-
-```sh
-./tg dev pack --dir=mods-external/<your_id>
-# if your mod has a web panel:
-./tg dev panel --dir=mods-external/<your_id>
-./tg dev pack --dir=mods-external/<your_id> --panel="$PWD/out/panels/<your_id>"
-```
-
-## Publishing to the marketplace
-
-1. **Add the repository topic:** in your GitHub repository's **About** settings, add the topic `tinkerglass-mod`. The mod proxy and CLI reject repositories without it.
-2. **Keep [`.github/workflows/ci.yml`](.github/workflows/ci.yml):** it runs tinkerglass's reusable `mod-build.yaml` on pushes/PRs and `mod-release.yml` on `v*` tags (pinned to a `tinkerglass-org/tinkerglass` commit SHA).
-3. **Tag a release:** set `"version"` in `mod.json` to a plain SemVer version (no prerelease suffix), commit, and push a matching `v<version>` tag:
-
-   ```sh
-   git tag v0.1.0
-   git push origin main v0.1.0
-   ```
-
-   CI validates `mod.json`, builds `tinkerglass-mod.zip` (including any `web.panel`), attaches a GitHub Actions build-provenance attestation, publishes the GitHub release, and announces it to `https://api.tinkerglass.org`.
-
-### Trust and visibility
-
-By default, the tinkerglass web app and CLI only list and install mods built in `tinkerglass-org` or attested by tinkerglass maintainers.
-
-- Anyone can test or install third-party mods immediately by enabling **Developer mode → Show and install untrusted mods** in the web app (or passing `--allow-untrusted` to `./tg mod`).
-- Maintainers can vouch for a third-party release with `./tg mod attest <repository-url>`, which makes that release trusted in the default catalog.
-- Mods can also be added to the [`tinkerglass-org`](https://github.com/tinkerglass-org) GitHub organization on request so their releases are trusted by default.
-
-## Further reading
-
-- [Writing a mod (`docs/mods.md`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/mods.md) — `mod.json` schema, rules for code inside `dji_glasses`, web panels, contracts, and the hub
-- [Home and status files (`docs/mods.md#home`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/mods.md#home) — cards, pills, footer, and logs
-- [Local mod development (`docs/dev.md#local-mod-checkouts`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/dev.md#local-mod-checkouts) — toolchain setup, live web panels, and testing
+`AGPL-3.0-or-later` (see `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, and `radio/LICENSE.OpenDJI`).

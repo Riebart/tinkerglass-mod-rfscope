@@ -1,59 +1,90 @@
 {
   "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
-  "platforms": {
-    "zv902": "1.0.1600"
-  },
   "sdk": "^1.0.0",
-  "id": "template",
-  "name": "Template",
-  "version": "1.0.2",
-  "summary": "Starting point for new mods: a setting, a libc hook, a menu entry and a row on Home.",
-  "description": "A minimal standalone tinkerglass mod showing how to read settings, interpose a libc call inside dji_glasses, register a More-menu callback, and publish live status to the goggles' Home screen and mod page.",
+  "id": "riebart_rfscope",
+  "name": "rfscope",
+  "version": "0.1.0",
+  "summary": "5.8 GHz FFT spectrum analyzer, waterfall, bench alignment, and IMU direction finder.",
+  "description": "Standalone 5.8 GHz RF diagnostic tool for DJI Goggles 3 using the Sparrow2 radio's complex I/Q stream. Features a full-screen FFT spectrum and scrolling waterfall, Low/High/Auto/HDR bracketed gain modes, bench VTX and antenna reference comparison, and IMU-assisted 360-degree direction finding.",
   "authors": [
     {
-      "name": "tinkerglass",
-      "github": "https://github.com/tinkerglass-org"
+      "name": "Riebart",
+      "github": "https://github.com/Riebart"
     }
   ],
   "license": "AGPL-3.0-or-later",
-  "maturity": "alpha",
-  "default": false,
-  "requires": {
-    "core.menu": "^1.0.0"
+  "links": {
+    "source": "https://github.com/Riebart/tinkerglass-mod-rfscope",
+    "issues": "https://github.com/Riebart/tinkerglass-mod-rfscope/issues"
   },
+  "images": [
+    "screenshots/main_page.png",
+    "screenshots/max_hold_and_scan.png",
+    "screenshots/r8_analog.png",
+    "screenshots/r8_analog_on_off.png",
+    "screenshots/r8_full_zoom.png"
+  ],
+  "platforms": {
+    "zv902": "1.0.1600"
+  },
+  "requires": {
+    "core.menu": "^1.0.0",
+    "core.display": "^1.0.0",
+    "core.hub": "^1.0.0"
+  },
+  "default": false,
+  "maturity": "alpha",
   "capabilities": [
-    "interposes open() in dji_glasses to log UI bitmap opens when enabled",
-    "adds a Template entry to the More menu and a live status row on Home"
+    "restarts the goggles' O4 radio with a receive hook in RAM while open, and restores stock DJI firmware on exit",
+    "fullscreen 1920x1080 spectrum and waterfall display on the video plane",
+    "reads the goggles' 5-way joystick and back button",
+    "reads 100 Hz head attitude from core.hub for direction finding"
   ],
   "build": {
-    "preload": {
-      "src": [
-        "template.c"
-      ],
-      "cflags": [
-        "-U_FORTIFY_SOURCE"
-      ]
+    "bins": {
+      "rfscope": {
+        "src": [
+          "src/*.c",
+          "radio/radio.c",
+          "radio/load.c",
+          "radio/gfsk.c"
+        ],
+        "include": [
+          "src",
+          "radio"
+        ],
+        "use": [
+          "ui"
+        ],
+        "libs": [
+          "m"
+        ],
+        "cflags": [
+          "-O3"
+        ]
+      }
+    },
+    "images": {
+      "radio_hook.bin": {
+        "src": "hook/hook.c",
+        "ld": "hook/hook.ld",
+        "max": 24576
+      },
+      "cp_hook.bin": {
+        "src": "hook/cp_hook.c",
+        "ld": "hook/cp_hook.ld",
+        "max": 6912
+      }
     }
   },
-  "config": {
-    "watch_opens": {
-      "type": "bool",
-      "label": "Log opens of UI pictures",
-      "default": false,
-      "help": "Write a debug log line whenever the stock UI opens an extern_bitmap file."
+  "menu": [
+    {
+      "label": "rfscope",
+      "subtitle": "5.8 GHz spectrum, waterfall, and DF",
+      "run": "rfscope",
+      "priority": 210,
+      "kind": "app"
     }
-  },
-  "home": {
-    "glyph": "settings",
-    "idle": "Not loaded",
-    "hint": "Start it from the web app"
-  },
-  "page": {
-    "status": true
-  },
-  "links": {
-    "source": "https://github.com/tinkerglass-org/tinkerglass-mod-template",
-    "issues": "https://github.com/tinkerglass-org/tinkerglass-mod-template/issues"
-  }
+  ]
 }
