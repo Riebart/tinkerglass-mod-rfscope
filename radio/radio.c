@@ -129,6 +129,7 @@ static int endpoints(void) {
 
 static int gain_known(void);
 static int gain_set_idle(int db);
+static int ensure_fd(void);
 
 static int attach(int quiet) {
     DIR *dir = opendir(TG_PATH_USB_SYSFS);
@@ -260,7 +261,7 @@ int radio_open(void) {
 
 int radio_tune(int mhz) {
     uint32_t st = 1;
-    if (R.fd < 0 || mhz < 5470 || mhz > 5969) return -1;
+    if (mhz < 5470 || mhz > 5969 || ensure_fd() < 0) return -1;
     if (R.gain_ok && R.gain_want != R.gain_now) {
         if (gain_set_idle(R.gain_want) < 0) return -1;
         R.gain_now = R.gain_want;
@@ -277,7 +278,7 @@ int radio_tune(int mhz) {
 
 #define RXDFE_PWR_BASE 0x52041038u
 int radio_read_pwr(uint32_t pwr[4]) {
-    if (R.fd < 0 || R.running || !pwr) return -1;
+    if (R.running || !pwr || ensure_fd() < 0) return -1;
     for (unsigned c = 0; c < 4u; c++) {
         uint32_t v = 0;
         if (read_word(RXDFE_PWR_BASE + c * 0x1000u, &v) < 0) return -1;
@@ -496,6 +497,19 @@ void radio_gain_again(int db) {
     __atomic_store_n(&g_again, 1, __ATOMIC_RELEASE);
 }
 
+/* The reader retires the fd when it stops with USB transfers it could not reap. Without this the radio stays
+ * unusable (every tune and start fails on fd < 0) until the app is restarted. The hook is still loaded in the
+ * radio, so reattach, and forget the gain and gain-change state, which is unknown now. */
+static int ensure_fd(void) {
+    if (R.fd >= 0) return 0;
+    if (R.running || !R.buf || !R.ring) return -1;
+    if (attach(1) < 0) return -1;
+    R.gain_now = RADIO_GAIN_NONE;
+    R.epoch_wait = 0;
+    __atomic_store_n(&g_again, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static int stream(void) {
     if (R.fd < 0) return -1;
     R.head = R.off = R.len = 0; R.pos = 0; R.run++; R.have = R.queued = R.out_busy = 0;
@@ -564,7 +578,7 @@ static void *reader(void *arg) {
 }
 
 int radio_start_chunk(int antennas, uint32_t flags, uint32_t chunk_frames) {
-    if (R.fd < 0) return -1;
+    if (ensure_fd() < 0) return -1;
     if (chunk_frames == 0 || chunk_frames > CHUNK) chunk_frames = CHUNK;
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
@@ -574,6 +588,8 @@ int radio_start_chunk(int antennas, uint32_t flags, uint32_t chunk_frames) {
         four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
         raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr, flags | IQP_F_KEEP } };
     __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.carry = 0;
+    R.epoch_wait = 0;
+    __atomic_store_n(&g_again, 0, __ATOMIC_RELEASE);
     R.gain_in = R.gain_now;
     memset(&R.st, 0, sizeof R.st);
     R.good_us = now_us();
@@ -615,8 +631,8 @@ void radio_stop(void) {
 }
 
 void radio_close(void) {
-    if (R.fd < 0) return;
     radio_stop();
+    if (R.fd < 0) ensure_fd();
     if (R.fd >= 0) {
         if (R.gain_ok && gain_set_idle(RADIO_GAIN_NONE) < 0) fprintf(stderr, "radio: the stock gains were not restored\n");
         if (command(CMD_TUNE, PARK, NULL) < 0) fprintf(stderr, "radio: its search did not leave the channel\n");
