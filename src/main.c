@@ -989,6 +989,13 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 memcpy(ref_dbm, live_dbm, sizeof ref_dbm);
                 ui.ref_capture_req = 0;
             }
+        }
+
+        sdr_bench_result_t bench;
+        sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
+                          snap_lo, snap_hi, ui.overlay, any_clip, &bench);
+
+        if (new_sweep) {
             float tgt_min = bench.noise_floor_dbm - 6.0f;
             float tgt_max = bench.noise_floor_dbm + 54.0f;
             if (tgt_min < SDR_DB_MIN_DEF) tgt_min = SDR_DB_MIN_DEF;
@@ -998,10 +1005,6 @@ static int sdr_worker(const volatile int *stop, void *ctx)
             wf.db_max += 0.15f * (tgt_max - wf.db_max);
             sdr_wf_push_row(&wf, live_dbm, SDR_DISP_BINS);
         }
-
-        sdr_bench_result_t bench;
-        sdr_bench_measure(live_dbm, ui.ref_frozen ? ref_dbm : NULL, SDR_DISP_BINS,
-                          snap_lo, snap_hi, ui.overlay, any_clip, &bench);
 
         if (hw_pwr_valid) {
             sdr_df_update_hw_pwr(&df, hw_pwr, hw_gain_db);
