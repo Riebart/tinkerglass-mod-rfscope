@@ -1264,12 +1264,11 @@ COLD static uint32_t fg_set_db(int32_t target_db)
                             : (diff - FG_STEP_DB / 2) / FG_STEP_DB;
     if (d < g_fg.g.min) d = g_fg.g.min;
     if (d > g_fg.g.max) d = g_fg.g.max;
-    if (d != g_fg.g.d) {
-        g_fg.g.d = d;
-        rf_gain_set();
-        if (!g_fg.on) return 1u;
-        g_fg.left = (int32_t)PK_RING_LEN;
-    }
+    if (d == g_fg.g.d) return 2u;
+    g_fg.g.d = d;
+    rf_gain_set();
+    if (!g_fg.on) return 1u;
+    g_fg.left = (int32_t)PK_RING_LEN;
     return 0u;
 }
 

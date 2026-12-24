@@ -55,8 +55,16 @@
 
 static uint32_t sdr_stream_flags(sdr_gain_mode_t gain)
 {
-    return (gain == SDR_GAIN_AUTO) ? (SDR_IQ_FLAGS | IQP_F_FAST_GAIN)
-                                   : (SDR_IQ_FLAGS | IQP_F_RF_GAIN);
+    if (gain == SDR_GAIN_AUTO) return SDR_IQ_FLAGS | IQP_F_FAST_GAIN;
+    if (gain == SDR_GAIN_HDR)  return SDR_IQ_FLAGS | IQP_F_RF_GAIN;
+    return SDR_IQ_FLAGS;
+}
+
+static int sdr_init_gain(sdr_gain_mode_t gain)
+{
+    if (gain == SDR_GAIN_LOW)  return SDR_GAIN_LOW_DB;
+    if (gain == SDR_GAIN_HIGH) return SDR_GAIN_HIGH_DB;
+    return GAIN_FAST_START;
 }
 
 typedef struct {
@@ -211,7 +219,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     capture_ctx_t *ctx = (capture_ctx_t *)vctx;
     uint64_t t0 = now_us();
 
-    if (gain_db != ctx->tuned_gain_db) {
+    if (abs(gain_db - ctx->tuned_gain_db) > 1) {
         uint32_t prev_epoch = ctx->last_gain_epoch;
         radio_gain_again(gain_db);
         int settled = 0;
@@ -387,7 +395,7 @@ static void *rf_thread_fn(void *arg)
             if (!streaming_live || live_mhz != target_mhz || live_gain_mode != gain) {
                 if (streaming_live) { radio_stop(); streaming_live = 0; }
                 uint64_t tt = now_us();
-                int init_g = GAIN_FAST_START;
+                int init_g = sdr_init_gain(gain);
                 radio_gain(init_g);
                 if (radio_tune(target_mhz) == 0) {
                     if (mode == SDR_MODE_DF && radio_read_pwr(actx.last_pwr) == 0) {
@@ -443,8 +451,8 @@ static void *rf_thread_fn(void *arg)
             if (actx.valid) {
                 memcpy(sh->hw_pwr, actx.last_pwr, sizeof sh->hw_pwr);
                 sh->hw_pwr_valid = 1;
-                sh->hw_gain_db   = cap.tuned_gain_db;
             }
+            sh->hw_gain_db = cap.tuned_gain_db;
             sh->any_clip   = any_clip;
             sh->sweep_frac = 1.0f;
             sh->sweep_seq++;
@@ -458,7 +466,7 @@ static void *rf_thread_fn(void *arg)
             pthread_mutex_unlock(&sh->mu);
         } else {
             if (streaming_live) { radio_stop(); streaming_live = 0; }
-            int init_g = GAIN_FAST_START;
+            int init_g = sdr_init_gain(gain);
             int aborted = 0;
             int last_tune_mhz = -1;
 

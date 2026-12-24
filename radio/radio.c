@@ -470,14 +470,18 @@ static int gain_set_gapless(int db) {
     return write_streaming(&m);
 }
 
+/* Returns 1 if new step written, 2 if already at step, 0 on failure (fallback to gapless). */
 static int gain_set_rf_fast(int db) {
     static req_t q;
     rsp_t r;
-    if (R.out_busy) return -1;
+    if (R.out_busy) return 0;
     q = (req_t){ MAGIC, CMD_SET_RF_GAIN, { (uint32_t)(int32_t)db, 0, 0, 0 } };
-    if (submit(&g_out, R.ep_out, &q, (int)sizeof q) < 0) return -1;
+    if (submit(&g_out, R.ep_out, &q, (int)sizeof q) < 0) return 0;
     R.out_busy = 1;
-    return read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_SET_RF_GAIN || r.status != 0 || r.len ? -1 : 0;
+    if (read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_SET_RF_GAIN || r.len) return 0;
+    if (r.status == 0u) return 1;
+    if (r.status == 2u) return 2;
+    return 0;
 }
 
 void radio_gain(int db) {
@@ -538,8 +542,10 @@ static int stream(void) {
             continue;
         }
         if (chunk(&q, NULL) < 0) return -1;
-        int rf_ok = (R.first.a[3] & IQP_F_RF_GAIN) && gain_set_rf_fast(want) == 0;
-        if (!rf_ok) {
+        int rf_rc = (R.first.a[3] & IQP_F_RF_GAIN) ? gain_set_rf_fast(want) : 0;
+        if (rf_rc == 2) {
+            R.epoch++;
+        } else if (rf_rc == 0) {
             if (gain_set_gapless(want) < 0) return -1;
             R.epoch_wait = APPLIED;
         }
