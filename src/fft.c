@@ -112,8 +112,12 @@ int sdr_fft_welch_iq8(const sdr_fft_t *f,
         if (dbm < SDR_DBM_FLOOR) dbm = SDR_DBM_FLOOR;
         out_dbm[i] = dbm;
     }
-    /* Interpolate center DC bin (128) from neighbors to eliminate residual LO leakage. */
-    out_dbm[SDR_FFT_N / 2] = 0.5f * (out_dbm[SDR_FFT_N / 2 - 1] + out_dbm[SDR_FFT_N / 2 + 1]);
+    /* Interpolate center DC bin +/-1 (Hann window skirt) from neighbors to eliminate LO leakage. */
+    const int dc = SDR_FFT_N / 2;
+    const float lo = out_dbm[dc - 2], hi = out_dbm[dc + 2];
+    out_dbm[dc - 1] = lo + 0.25f * (hi - lo);
+    out_dbm[dc]     = lo + 0.50f * (hi - lo);
+    out_dbm[dc + 1] = lo + 0.75f * (hi - lo);
     return segs;
 }
 

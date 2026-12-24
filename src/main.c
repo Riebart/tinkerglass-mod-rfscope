@@ -47,12 +47,12 @@
 #define SDR_SETTLE_FRAMES      6
 #define SDR_AUTO_SETTLE_FRAMES 24          /* ~6 ms: drains PK_RING_LEN (~15) + fastgain convergence */
 #define SDR_GAIN_DRAIN_MAX     256
-#define SDR_AVG_FRAMES         3
+#define SDR_AVG_FRAMES         7
 #define SDR_FIRST_TMO_MS       800         /* first frame after start (WIN_PREPARED can take ~600 ms) */
 #define SDR_FRAME_TMO_MS       300
 #define SDR_SWEEP_STEP_MHZ     8.0f
 #define SDR_SWEEP_HALF_MHZ     4.5f
-#define SDR_SWEEP_CHUNK        10u
+#define SDR_SWEEP_CHUNK        14u
 #define SDR_HDR_CHUNK          8u          /* small chunk so CMD_SET_RF_GAIN runs within ~2 ms */
 #define SDR_LO_OFFSET_MHZ      0.5f
 
@@ -286,30 +286,25 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     if (got == 0) { ctx->frames_tmo++; return -1; }
 
     for (int i = 0; i < SDR_FFT_N; i++) {
-        float db;
-        if (got == 3) {
-            float a = frames_dbm[0][i], b = frames_dbm[1][i], c = frames_dbm[2][i];
-            if (a > b) { float t = a; a = b; b = t; }
-            if (b > c) { float t = b; b = c; c = t; }
-            if (a > b) { float t = a; a = b; b = t; }
-            db = b;
-        } else if (got == 2) {
-            db = frames_dbm[0][i] < frames_dbm[1][i] ? frames_dbm[0][i] : frames_dbm[1][i];
-        } else {
-            db = frames_dbm[0][i];
+        float tmp[SDR_AVG_FRAMES];
+        for (int k = 0; k < got; k++) tmp[k] = frames_dbm[k][i];
+        for (int k = 1; k < got; k++) {
+            float v = tmp[k];
+            int j = k - 1;
+            while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
+            tmp[j + 1] = v;
         }
+        float db = tmp[got / 2];
         out_dbm[i] = (db < SDR_DBM_FLOOR) ? SDR_DBM_FLOOR : db;
     }
     if (out_peak) {
-        if (got == 3) {
-            uint16_t a = frame_pks[0], b = frame_pks[1], c = frame_pks[2];
-            if (a > b) { uint16_t t = a; a = b; b = t; }
-            if (b > c) { uint16_t t = b; b = c; c = t; }
-            if (a > b) { uint16_t t = a; a = b; b = t; }
-            *out_peak = b;
-        } else {
-            *out_peak = frame_pks[0];
+        for (int k = 1; k < got; k++) {
+            uint16_t v = frame_pks[k];
+            int j = k - 1;
+            while (j >= 0 && frame_pks[j] > v) { frame_pks[j + 1] = frame_pks[j]; j--; }
+            frame_pks[j + 1] = v;
         }
+        *out_peak = frame_pks[got / 2];
     }
 
     uint64_t total_us = now_us() - t0;
@@ -331,15 +326,20 @@ static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
     for (int i = 0; i < SDR_DISP_BINS; i++) slice_max[i] = -999.0f;
 
     const float bin_mhz = ((float)SDR_SAMPLE_RATE_HZ / 1e6f) / (float)SDR_FFT_N;
+    const float half_bin = 0.5f * bin_mhz;
     for (int b = 0; b < SDR_FFT_N; b++) {
         float offset_mhz = ((float)b - (float)(SDR_FFT_N / 2)) * bin_mhz;
         if (fabsf(offset_mhz) > half_bw_mhz) continue;
-        float bin_f = center_f + offset_mhz;
-        if (bin_f < win_lo || bin_f > win_hi) continue;
-        int idx = (int)(((bin_f - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1) + 0.5f);
-        if (idx < 0) idx = 0;
-        if (idx >= SDR_DISP_BINS) idx = SDR_DISP_BINS - 1;
-        if (win_dbm[b] > slice_max[idx]) slice_max[idx] = win_dbm[b];
+        float f_lo = center_f + offset_mhz - half_bin;
+        float f_hi = center_f + offset_mhz + half_bin;
+        if (f_hi < win_lo || f_lo > win_hi) continue;
+        int i0 = (int)floorf(((f_lo - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1));
+        int i1 = (int)ceilf(((f_hi - win_lo) / span_mhz) * (float)(SDR_DISP_BINS - 1));
+        if (i0 < 0) i0 = 0;
+        if (i1 >= SDR_DISP_BINS) i1 = SDR_DISP_BINS - 1;
+        for (int idx = i0; idx <= i1; idx++) {
+            if (win_dbm[b] > slice_max[idx]) slice_max[idx] = win_dbm[b];
+        }
     }
 
     for (int i = 0; i < SDR_DISP_BINS; i++) {
