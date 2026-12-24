@@ -44,14 +44,17 @@
 #define GAIN_FAST_START    20              /* dB: keeps external LNAs enabled for RF-bus gain control */
 #define SDR_LED_AFTER_N    (RADIO_RATE / 2u)   /* 0.5 s before falling back from hook fastgain */
 #define SDR_LED_AGAIN_N    (RADIO_RATE / 20u)  /* 50 ms once hook fastgain was active */
-#define SDR_SETTLE_FRAMES  1
-#define SDR_GAIN_DRAIN_MAX 256
-#define SDR_AVG_FRAMES     3
-#define SDR_FRAME_TMO_MS   120
-#define SDR_SWEEP_STEP_MHZ 8.0f
-#define SDR_SWEEP_HALF_MHZ 4.5f
-#define SDR_SWEEP_CHUNK    5u
-#define SDR_LO_OFFSET_MHZ  0.5f
+#define SDR_SETTLE_FRAMES      1
+#define SDR_AUTO_SETTLE_FRAMES 24          /* ~6 ms: drains PK_RING_LEN (~15) + fastgain convergence */
+#define SDR_GAIN_DRAIN_MAX     256
+#define SDR_AVG_FRAMES         3
+#define SDR_FIRST_TMO_MS       800         /* first frame after start (WIN_PREPARED can take ~600 ms) */
+#define SDR_FRAME_TMO_MS       300
+#define SDR_SWEEP_STEP_MHZ     8.0f
+#define SDR_SWEEP_HALF_MHZ     4.5f
+#define SDR_SWEEP_CHUNK        5u
+#define SDR_HDR_CHUNK          8u          /* small chunk so CMD_SET_RF_GAIN runs within ~2 ms */
+#define SDR_LO_OFFSET_MHZ      0.5f
 
 static uint32_t sdr_stream_flags(sdr_gain_mode_t gain)
 {
@@ -73,6 +76,7 @@ typedef struct {
     uint32_t  last_gain_epoch;
     uint32_t  led_wait;
     int       fast_fallback;
+    int       first_frame;
     sdr_fft_t fft;
     float     last_ant_dbm[4];
     uint32_t  frames_ok;
@@ -214,6 +218,14 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
     }
 }
 
+static radio_frame_t *sdr_radio_next(capture_ctx_t *ctx)
+{
+    int tmo = ctx->first_frame ? SDR_FIRST_TMO_MS : SDR_FRAME_TMO_MS;
+    radio_frame_t *f = radio_next(tmo);
+    if (f) ctx->first_frame = 0;
+    return f;
+}
+
 static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N], uint16_t *out_peak)
 {
     capture_ctx_t *ctx = (capture_ctx_t *)vctx;
@@ -224,7 +236,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         radio_gain_again(gain_db);
         int settled = 0;
         for (int s = 0; s < SDR_GAIN_DRAIN_MAX; s++) {
-            radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+            radio_frame_t *f = sdr_radio_next(ctx);
             if (!f) { ctx->frames_tmo++; return -1; }
             int match = (f->gain_epoch != prev_epoch && (abs(f->gain - gain_db) <= 2 || f->gain == RADIO_GAIN_NONE));
             if (match) {
@@ -239,7 +251,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     } else {
         /* Discard SDR_SETTLE_FRAMES initial frame(s) to absorb residual RFIC unmute transient. */
         for (int s = 0; s < SDR_SETTLE_FRAMES; s++) {
-            radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+            radio_frame_t *f = sdr_radio_next(ctx);
             if (!f) { ctx->frames_tmo++; return -1; }
             ctx->last_gain_epoch = f->gain_epoch;
             radio_done();
@@ -256,7 +268,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     uint64_t fft_us = 0;
 
     for (int k = 0; k < SDR_AVG_FRAMES; k++) {
-        radio_frame_t *f = radio_next(SDR_FRAME_TMO_MS);
+        radio_frame_t *f = sdr_radio_next(ctx);
         if (!f) {
             if (got == 0) { ctx->frames_tmo++; return -1; }
             break;
@@ -401,13 +413,18 @@ static void *rf_thread_fn(void *arg)
                     if (mode == SDR_MODE_DF && radio_read_pwr(actx.last_pwr) == 0) {
                         actx.valid = 1;
                     }
-                    if (radio_start(RADIO_ALL, sdr_stream_flags(gain)) == 0) {
+                    uint32_t lflags = sdr_stream_flags(gain);
+                    int lrc = (gain == SDR_GAIN_HDR)
+                        ? radio_start_chunk(RADIO_ALL, lflags, SDR_HDR_CHUNK)
+                        : radio_start(RADIO_ALL, lflags);
+                    if (lrc == 0) {
                         streaming_live = 1;
                         live_mhz = target_mhz;
                         live_gain_mode = gain;
                         cap.tuned_gain_db = init_g;
                         cap.led_wait = 0;
                         cap.fast_fallback = 0;
+                        cap.first_frame = 1;
                     }
                 }
                 ms_tune = (float)(now_us() - tt) * 1e-3f;
@@ -493,18 +510,29 @@ static void *rf_thread_fn(void *arg)
                 uint32_t step_pwr[4] = {0, 0, 0, 0};
                 int pwr_ok = (mode == SDR_MODE_DF && radio_read_pwr(step_pwr) == 0);
                 uint32_t sflags = sdr_stream_flags(gain);
-                int rc_start = (gain == SDR_GAIN_HDR || gain == SDR_GAIN_AUTO)
-                    ? radio_start(RADIO_ALL, sflags)
-                    : radio_start_chunk(RADIO_ALL, sflags, SDR_SWEEP_CHUNK);
+                int rc_start = (gain == SDR_GAIN_HDR)
+                    ? radio_start_chunk(RADIO_ALL, sflags, SDR_HDR_CHUNK)
+                    : (gain == SDR_GAIN_AUTO)
+                        ? radio_start(RADIO_ALL, sflags)
+                        : radio_start_chunk(RADIO_ALL, sflags, SDR_SWEEP_CHUNK);
                 if (rc_start != 0) continue;
                 float ms_tune = (float)(now_us() - tt) * 1e-3f;
                 cap.tuned_gain_db = init_g;
                 cap.led_wait = 0;
                 cap.fast_fallback = 0;
+                cap.first_frame = 1;
 
                 int clipped = 0, used_gain = init_g;
                 int swp_rc = -1;
                 if (gain == SDR_GAIN_AUTO && !cap.fast_fallback) {
+                    /* Drain PK_RING_LEN (~15 frames) + fastgain convergence before measuring */
+                    for (int s = 0; s < SDR_AUTO_SETTLE_FRAMES; s++) {
+                        radio_frame_t *sf = sdr_radio_next(&cap);
+                        if (!sf) break;
+                        cap.last_gain_epoch = sf->gain_epoch;
+                        if (sf->led) cap.tuned_gain_db = sf->gain;
+                        radio_done();
+                    }
                     uint16_t pk = 0;
                     swp_rc = sparrow_capture_cb(&cap, cap.tuned_gain_db, win_dbm, &pk);
                     if (swp_rc == 0) {

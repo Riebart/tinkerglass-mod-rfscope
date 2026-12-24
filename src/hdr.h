@@ -12,7 +12,7 @@
 
 #define SDR_GAIN_LOW_DB       (-20)
 #define SDR_GAIN_HIGH_DB      10
-#define SDR_CLIP_PEAK         1200u   /* matches Sparrow2 strong-signal clip threshold */
+#define SDR_CLIP_PEAK         1600u   /* above FG_TOP (1536); matches RFIC limiting onset */
 #define SDR_HDR_BLEND_LO_DBM  (-52.0f)
 #define SDR_HDR_BLEND_HI_DBM  (-46.0f)
 
