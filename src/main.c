@@ -39,12 +39,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SDR_DISP_BINS      512
+#define SDR_DISP_BINS      1920
 #define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
 #define GAIN_FAST_START    20              /* dB: keeps external LNAs enabled for RF-bus gain control */
 #define SDR_LED_AFTER_N    (RADIO_RATE / 2u)   /* 0.5 s before falling back from hook fastgain */
 #define SDR_LED_AGAIN_N    (RADIO_RATE / 20u)  /* 50 ms once hook fastgain was active */
-#define SDR_SETTLE_FRAMES      1
+#define SDR_SETTLE_FRAMES      6
 #define SDR_AUTO_SETTLE_FRAMES 24          /* ~6 ms: drains PK_RING_LEN (~15) + fastgain convergence */
 #define SDR_GAIN_DRAIN_MAX     256
 #define SDR_AVG_FRAMES         3
@@ -52,7 +52,7 @@
 #define SDR_FRAME_TMO_MS       300
 #define SDR_SWEEP_STEP_MHZ     8.0f
 #define SDR_SWEEP_HALF_MHZ     4.5f
-#define SDR_SWEEP_CHUNK        5u
+#define SDR_SWEEP_CHUNK        10u
 #define SDR_HDR_CHUNK          8u          /* small chunk so CMD_SET_RF_GAIN runs within ~2 ms */
 #define SDR_LO_OFFSET_MHZ      0.5f
 
@@ -245,12 +245,10 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
         ctx->settled = 1;
     }
 
-    /* Average SDR_AVG_FRAMES consecutive frames (18 Welch 1024-pt segments) in linear power. */
-    double acc_lin[SDR_FFT_N];
-    for (int i = 0; i < SDR_FFT_N; i++) acc_lin[i] = 0.0;
-
-    float frame_dbm[SDR_FFT_N];
-    uint16_t max_pk = 0;
+    /* Collect SDR_AVG_FRAMES (3) frames and take per-bin median so a single
+     * unsettled/transient frame cannot blow up an entire 8 MHz sweep window. */
+    float frames_dbm[SDR_AVG_FRAMES][SDR_FFT_N];
+    uint16_t frame_pks[SDR_AVG_FRAMES];
     int got = 0;
     uint64_t fft_us = 0;
 
@@ -276,12 +274,9 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
             uint64_t tf0 = now_us();
             uint16_t pk = 0;
             int eff_gain = (f->gain != RADIO_GAIN_NONE) ? f->gain : gain_db;
-            process_frame(ctx, f, eff_gain, frame_dbm, &pk);
+            process_frame(ctx, f, eff_gain, frames_dbm[got], &pk);
             fft_us += now_us() - tf0;
-            if (pk > max_pk) max_pk = pk;
-            for (int i = 0; i < SDR_FFT_N; i++) {
-                acc_lin[i] += pow(10.0, (double)frame_dbm[i] * 0.1);
-            }
+            frame_pks[got] = pk;
             got++;
             ctx->frames_ok++;
         }
@@ -291,11 +286,31 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
     if (got == 0) { ctx->frames_tmo++; return -1; }
 
     for (int i = 0; i < SDR_FFT_N; i++) {
-        double avg = acc_lin[i] / (double)got;
-        float db = (avg > 1e-13) ? (float)(10.0 * log10(avg)) : SDR_DBM_FLOOR;
+        float db;
+        if (got == 3) {
+            float a = frames_dbm[0][i], b = frames_dbm[1][i], c = frames_dbm[2][i];
+            if (a > b) { float t = a; a = b; b = t; }
+            if (b > c) { float t = b; b = c; c = t; }
+            if (a > b) { float t = a; a = b; b = t; }
+            db = b;
+        } else if (got == 2) {
+            db = frames_dbm[0][i] < frames_dbm[1][i] ? frames_dbm[0][i] : frames_dbm[1][i];
+        } else {
+            db = frames_dbm[0][i];
+        }
         out_dbm[i] = (db < SDR_DBM_FLOOR) ? SDR_DBM_FLOOR : db;
     }
-    if (out_peak) *out_peak = max_pk;
+    if (out_peak) {
+        if (got == 3) {
+            uint16_t a = frame_pks[0], b = frame_pks[1], c = frame_pks[2];
+            if (a > b) { uint16_t t = a; a = b; b = t; }
+            if (b > c) { uint16_t t = b; b = c; c = t; }
+            if (a > b) { uint16_t t = a; a = b; b = t; }
+            *out_peak = b;
+        } else {
+            *out_peak = frame_pks[0];
+        }
+    }
 
     uint64_t total_us = now_us() - t0;
     ctx->last_fft_ms = (float)fft_us * 1e-3f;
