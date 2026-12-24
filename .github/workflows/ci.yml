@@ -50,6 +50,31 @@ jobs:
           '
       - run: ./tg dev pack --dir=../mod
         working-directory: platform
+      - name: Verify M7 hook and radio binary size budgets
+        run: |
+          set -euo pipefail
+          ZIP="platform/out/tinkerglass-mod.zip"
+          M7_MAX=24576
+          BIN_MAX=524288
+          TMP=$(mktemp -d)
+          unzip -q "$ZIP" -d "$TMP"
+          HOOK=$(find "$TMP" -name "radio_hook.bin" | head -n 1)
+          BIN=$(find "$TMP" -type f -name "rfscope" | head -n 1)
+          if [ -z "$HOOK" ]; then echo "ERROR: radio_hook.bin not found in mod archive"; exit 1; fi
+          if [ -z "$BIN" ]; then echo "ERROR: rfscope binary not found in mod archive"; exit 1; fi
+          HOOK_SZ=$(stat -c%s "$HOOK")
+          BIN_SZ=$(stat -c%s "$BIN")
+          echo "radio_hook.bin: ${HOOK_SZ} / ${M7_MAX} bytes"
+          echo "rfscope:        ${BIN_SZ} / ${BIN_MAX} bytes"
+          if [ "$HOOK_SZ" -gt "$M7_MAX" ]; then
+            echo "ERROR: radio_hook.bin exceeds 24 KiB M7 budget (${HOOK_SZ} > ${M7_MAX})"
+            exit 1
+          fi
+          if [ "$BIN_SZ" -gt "$BIN_MAX" ]; then
+            echo "ERROR: rfscope binary exceeds 512 KiB budget (${BIN_SZ} > ${BIN_MAX})"
+            exit 1
+          fi
+          rm -rf "$TMP"
       - name: Name mod archive
         id: archive
         run: |

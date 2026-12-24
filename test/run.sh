@@ -24,6 +24,7 @@ run_test() {
 run_test lock_test      test/lock_test.c      src/lock.c
 run_test fft_test       test/fft_test.c       src/fft.c
 run_test hdr_test       test/hdr_test.c       src/hdr.c
+run_test fastgain_test  test/fastgain_test.c
 run_test waterfall_test test/waterfall_test.c src/waterfall.c
 run_test ui_state_test  test/ui_state_test.c  src/ui_state.c
 run_test bench_test     test/bench_test.c     src/bench.c
