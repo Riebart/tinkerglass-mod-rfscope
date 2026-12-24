@@ -40,19 +40,21 @@
 #endif
 
 #define SDR_DISP_BINS      1920
-#define SDR_IQ_FLAGS       (RADIO_FLAGS | IQP_F_FOUR)
+#define SDR_IQ_FLAGS       (RADIO_FLAGS_20 | IQP_F_FOUR)
 #define GAIN_FAST_START    20              /* dB: keeps external LNAs enabled for RF-bus gain control */
 #define SDR_LED_AFTER_N    (RADIO_RATE / 2u)   /* 0.5 s before falling back from hook fastgain */
 #define SDR_LED_AGAIN_N    (RADIO_RATE / 20u)  /* 50 ms once hook fastgain was active */
 #define SDR_SETTLE_FRAMES      6
 #define SDR_AUTO_SETTLE_FRAMES 24          /* ~6 ms: drains PK_RING_LEN (~15) + fastgain convergence */
 #define SDR_GAIN_DRAIN_MAX     256
-#define SDR_AVG_FRAMES         7
+#define SDR_AVG_FRAMES         9           /* 25th-percentile across 9 frames rejects short Wi-Fi bursts */
 #define SDR_FIRST_TMO_MS       800         /* first frame after start (WIN_PREPARED can take ~600 ms) */
 #define SDR_FRAME_TMO_MS       300
-#define SDR_SWEEP_STEP_MHZ     8.0f
-#define SDR_SWEEP_HALF_MHZ     4.5f
-#define SDR_SWEEP_CHUNK        14u
+#define SDR_SWEEP_STEP_MHZ     6.0f        /* offset-LO upper sideband [+1.0 .. +7.0 MHz] at 20 MHz BW */
+#define SDR_SWEEP_HALF_MHZ     4.5f        /* Live (+/-4M) centered half-bandwidth */
+#define SDR_SWEEP_USB_LO_MHZ   1.0f        /* excludes +/-1 MHz zero-IF DC / 1/f flicker hump */
+#define SDR_SWEEP_USB_HI_MHZ   7.0f        /* inside 7.68 MHz Nyquist at 15.36 MSPS */
+#define SDR_SWEEP_CHUNK        16u
 #define SDR_HDR_CHUNK          8u          /* small chunk so CMD_SET_RF_GAIN runs within ~2 ms */
 #define SDR_LO_OFFSET_MHZ      0.5f
 
@@ -294,7 +296,7 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
             while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
             tmp[j + 1] = v;
         }
-        float db = tmp[got / 2];
+        float db = tmp[got / 4];
         out_dbm[i] = (db < SDR_DBM_FLOOR) ? SDR_DBM_FLOOR : db;
     }
     if (out_peak) {
@@ -320,7 +322,8 @@ static void reset_trace(float *buf, int n, float val)
 
 static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
                                float win_lo, float win_hi, float span_mhz,
-                               float half_bw_mhz, float live_dbm[SDR_DISP_BINS])
+                               float off_lo_mhz, float off_hi_mhz,
+                               float live_dbm[SDR_DISP_BINS])
 {
     float slice_max[SDR_DISP_BINS];
     for (int i = 0; i < SDR_DISP_BINS; i++) slice_max[i] = -999.0f;
@@ -329,7 +332,7 @@ static void map_window_to_disp(float center_f, const float win_dbm[SDR_FFT_N],
     const float half_bin = 0.5f * bin_mhz;
     for (int b = 0; b < SDR_FFT_N; b++) {
         float offset_mhz = ((float)b - (float)(SDR_FFT_N / 2)) * bin_mhz;
-        if (fabsf(offset_mhz) > half_bw_mhz) continue;
+        if (offset_mhz < off_lo_mhz || offset_mhz > off_hi_mhz) continue;
         float f_lo = center_f + offset_mhz - half_bin;
         float f_hi = center_f + offset_mhz + half_bin;
         if (f_hi < win_lo || f_lo > win_hi) continue;
@@ -442,7 +445,7 @@ static void *rf_thread_fn(void *arg)
                     if (cap_rc == 0) {
                         if (pk > SDR_CLIP_PEAK) any_clip = 1;
                         map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
-                                           span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                                           span_mhz, -SDR_SWEEP_HALF_MHZ, SDR_SWEEP_HALF_MHZ, local_live);
                     }
                 } else {
                     cap_rc = sdr_hdr_capture_window(gain, sparrow_capture_cb, &cap,
@@ -450,7 +453,7 @@ static void *rf_thread_fn(void *arg)
                     if (cap_rc == 0) {
                         if (clipped) any_clip = 1;
                         map_window_to_disp((float)live_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
-                                           span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                                           span_mhz, -SDR_SWEEP_HALF_MHZ, SDR_SWEEP_HALF_MHZ, local_live);
                     }
                 }
                 if (cap_rc != 0) {
@@ -491,12 +494,12 @@ static void *rf_thread_fn(void *arg)
             int aborted = 0;
             int last_tune_mhz = -1;
 
-            for (float f = win_lo + SDR_SWEEP_HALF_MHZ;
-                 f <= win_hi + SDR_SWEEP_HALF_MHZ - 0.5f;
-                 f += SDR_SWEEP_STEP_MHZ) {
-                float tune_f = f;
+            for (float seg_lo = win_lo;
+                 seg_lo < win_hi - 0.5f;
+                 seg_lo += SDR_SWEEP_STEP_MHZ) {
+                float tune_f = seg_lo - SDR_SWEEP_USB_LO_MHZ - SDR_LO_OFFSET_MHZ;
                 if (tune_f > 5968.0f) tune_f = 5968.0f;
-                if (tune_f < 5472.0f) tune_f = 5472.0f;
+                if (tune_f < 5470.0f) tune_f = 5470.0f;
 
                 int tune_mhz = (int)(tune_f + 0.5f);
                 if (tune_mhz == last_tune_mhz) break;
@@ -550,13 +553,13 @@ static void *rf_thread_fn(void *arg)
                 if (swp_rc == 0) {
                     if (clipped) any_clip = 1;
                     map_window_to_disp((float)tune_mhz + SDR_LO_OFFSET_MHZ, win_dbm, win_lo, win_hi,
-                                       span_mhz, SDR_SWEEP_HALF_MHZ, local_live);
+                                       span_mhz, SDR_SWEEP_USB_LO_MHZ, SDR_SWEEP_USB_HI_MHZ, local_live);
                 }
                 uint64_t ts0 = now_us();
                 radio_stop();
                 float ms_stop = (float)(now_us() - ts0) * 1e-3f;
 
-                float frac = (tune_f - win_lo) / span_mhz;
+                float frac = (seg_lo + SDR_SWEEP_STEP_MHZ - win_lo) / span_mhz;
                 if (frac > 1.0f) frac = 1.0f;
                 pthread_mutex_lock(&sh->mu);
                 if (sh->cfg_gen == gen) {
