@@ -3,8 +3,8 @@
   "schema": 3,
   "sdk": "^1.0.0",
   "id": "riebart_rfscope",
-  "name": "rfscope",
-  "version": "0.1.0",
+  "name": "RF Scope",
+  "version": "0.1.1",
   "summary": "5.8 GHz FFT spectrum analyzer, waterfall, bench alignment, and IMU direction finder.",
   "description": "Standalone 5.8 GHz RF diagnostic tool for DJI Goggles 3 using the Sparrow2 radio's complex I/Q stream. Features a full-screen FFT spectrum and scrolling waterfall, Low/High/Auto/HDR bracketed gain modes, bench VTX and antenna reference comparison, and IMU-assisted 360-degree direction finding.",
   "authors": [
