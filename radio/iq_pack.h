@@ -81,6 +81,7 @@ struct iqp_frame_hdr {
  */
 #define CMD_IQ_STREAM_PACKED 15u
 #define CMD_PACK_BENCH       16u
+#define CMD_SET_RF_GAIN      18u   /* a0 = target gain in dB (int32_t); direct RF-bus write while held */
 #define CMD_RING_PROBE       17u   /* a0 = milliseconds to watch (at most 5000), a1 = ant mask,
                                       a2 = report pauses of the write pointer longer than this
                                       many microseconds (0 = 200), a3 = IQP_F_* (bw, ring length).
@@ -100,6 +101,7 @@ struct iqp_frame_hdr {
 #define IQP_F_FAST_GAIN 0x100000u /* with IQP_F_HOLD: the hook follows the level itself (fastgain.h). Each frame's `shift`
                                      is then its samples' gain in dB + IQP_GAIN_ZERO, or 0 while the hook leaves the gain alone */
 #define IQP_F_CP_OFFLOAD 0x200000u /* with IQP_F_FOUR: run 4-antenna MRC on Sparrow2 CP core and send IQP_FMT_IQ8_MRC4 (4x less USB) */
+#define IQP_F_RF_GAIN    0x400000u /* with IQP_F_HOLD: host sets gain via CMD_SET_RF_GAIN; hook reports gain in `shift` without auto-AGC */
 #define IQP_GAIN_ZERO   100
 #define IQP_GAIN_LEAST  16        /* below: a packing shift, from a hook of before this flag that is still in the radio.
                                      The lowest gain is about 34 */

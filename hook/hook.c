@@ -1254,20 +1254,41 @@ COLD static void pk_count_full(uint32_t rd, uint32_t n, uint32_t stride)
     }
 }
 
+/* Direct RF-bus gain target from host (CMD_SET_RF_GAIN) while search is held */
+COLD static uint32_t fg_set_db(int32_t target_db)
+{
+    fg_look();
+    if (!g_fg.on) return 1u;
+    int32_t diff = g_fg.db - target_db;
+    int32_t d = (diff >= 0) ? (diff + FG_STEP_DB / 2) / FG_STEP_DB
+                            : (diff - FG_STEP_DB / 2) / FG_STEP_DB;
+    if (d < g_fg.g.min) d = g_fg.g.min;
+    if (d > g_fg.g.max) d = g_fg.g.max;
+    if (d != g_fg.g.d) {
+        g_fg.g.d = d;
+        rf_gain_set();
+        if (!g_fg.on) return 1u;
+        g_fg.left = (int32_t)PK_RING_LEN;
+    }
+    return 0u;
+}
+
 /* A frame of n samples was read, up to rd. Returns its gain for the frame's header */
 __attribute__((noinline))
-static uint32_t fg_frame(uint32_t base, uint32_t rd, uint32_t stride, uint32_t peak, uint32_t n)
+static uint32_t fg_frame(uint32_t base, uint32_t rd, uint32_t stride, uint32_t peak, uint32_t n, uint32_t auto_agc)
 {
     const uint32_t bytes = n * 4u * stride;
     if (!g_fg.on) return 0u;
     if (g_fg.left > 0) { g_fg.left -= (int32_t)bytes; return (uint32_t)(g_fg.in + IQP_GAIN_ZERO); }
     g_fg.in = g_fg.db - FG_STEP_DB * g_fg.g.d;
-    if (peak >= FG_TOP && !g_pk_looked) pk_count_full(rd >= bytes ? rd - bytes : rd + PK_RING_LEN - bytes, n, stride);
-    if (g_pk_ant.on) peak = fastgain_peak(peak, g_pk_ant.a.over[0] | g_pk_ant.a.over[1] | g_pk_ant.a.over[2] | g_pk_ant.a.over[3]);
-    if (n >= 1024u && fastgain_frame(&g_fg.g, n, peak, g_pk_full, g_pk_looked) != 0) {
-        rf_gain_set();
-        const uint32_t wr = REG32(base + 0x5cu) - PK_RING_BASE;
-        g_fg.left = (wr >= PK_RING_LEN ? (int32_t)PK_RING_LEN : (int32_t)(wr >= rd ? wr - rd : wr + PK_RING_LEN - rd)) + 1024;
+    if (auto_agc) {
+        if (peak >= FG_TOP && !g_pk_looked) pk_count_full(rd >= bytes ? rd - bytes : rd + PK_RING_LEN - bytes, n, stride);
+        if (g_pk_ant.on) peak = fastgain_peak(peak, g_pk_ant.a.over[0] | g_pk_ant.a.over[1] | g_pk_ant.a.over[2] | g_pk_ant.a.over[3]);
+        if (n >= 1024u && fastgain_frame(&g_fg.g, n, peak, g_pk_full, g_pk_looked) != 0) {
+            rf_gain_set();
+            const uint32_t wr = REG32(base + 0x5cu) - PK_RING_BASE;
+            g_fg.left = (wr >= PK_RING_LEN ? (int32_t)PK_RING_LEN : (int32_t)(wr >= rd ? wr - rd : wr + PK_RING_LEN - rd)) + 1024;
+        }
     }
     return (uint32_t)(g_fg.in + IQP_GAIN_ZERO);
 }
@@ -1411,7 +1432,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
     }
 
     const uint32_t fast = flags & IQP_F_FAST_GAIN;
-    if (fast) { if (!resumed) g_fg.on = g_fg.failed = 0u; fg_look(); }
+    const uint32_t rfgain = flags & IQP_F_RF_GAIN;
+    if (fast || rfgain) { if (!resumed) g_fg.on = g_fg.failed = 0u; fg_look(); }
 
     if (cached) pk_cache_on();
     st.ccr = REG32(SCB_CCR);
@@ -1591,7 +1613,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
             fh->fmt   = (uint8_t)(fmt | (gap ? IQP_FMT_PAUSE : 0u) | (g_pk_ant.on ? g_pk_ant.sent << 4 : 0u));
             fh->shift = (uint8_t)shift;
         }
-        if (fast) fh->shift = (uint8_t)fg_frame(base, rd, stride, peak, take);
+        if (fast || rfgain) fh->shift = (uint8_t)fg_frame(base, rd, stride, peak, take, fast);
         fh->n     = (uint16_t)take;
         fh->peak  = (uint16_t)(peak > 0xffffu ? 0xffffu : peak);
         fh->lost  = lost + gap;
@@ -1931,6 +1953,11 @@ COLD static void odji_sdr_task(void *arg)
             break;
         }
 #endif
+        case CMD_SET_RF_GAIN: {
+            uint32_t st = fg_set_db((int32_t)req->a0);
+            send_rsp(opened, CMD_SET_RF_GAIN, st, NULL, 0u);
+            break;
+        }
         case CMD_RESTORE_DIGITAL: {
             restore_digital_stock();
             uint32_t ok = REG32(G3_SCAN_SLOT0_A);

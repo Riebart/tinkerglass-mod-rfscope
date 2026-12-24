@@ -362,7 +362,7 @@ static int take_frame(unsigned bytes) {
     if (read_exact(f->u.bytes, bytes) < 0) return -1;
     if (f->u.h.magic != IQP_MAGIC || f->u.h.n + sizeof f->u.h > bytes) return -1;
     if (R.epoch_wait && --R.epoch_wait == 0) { R.epoch++; R.gain_in = R.gain_now; }
-    f->led = (R.first.a[3] & IQP_F_FAST_GAIN) && f->u.h.shift >= IQP_GAIN_LEAST;
+    f->led = ((R.first.a[3] & (IQP_F_FAST_GAIN | IQP_F_RF_GAIN)) != 0u) && f->u.h.shift >= IQP_GAIN_LEAST;
     if (f->led) {
         const int db = (int)f->u.h.shift - IQP_GAIN_ZERO;
         if (db != R.gain_in) { R.gain_in = db; R.epoch++; pthread_mutex_lock(&R.mu); R.st.gains++; pthread_mutex_unlock(&R.mu); }
@@ -470,6 +470,16 @@ static int gain_set_gapless(int db) {
     return write_streaming(&m);
 }
 
+static int gain_set_rf_fast(int db) {
+    static req_t q;
+    rsp_t r;
+    if (R.out_busy) return -1;
+    q = (req_t){ MAGIC, CMD_SET_RF_GAIN, { (uint32_t)(int32_t)db, 0, 0, 0 } };
+    if (submit(&g_out, R.ep_out, &q, (int)sizeof q) < 0) return -1;
+    R.out_busy = 1;
+    return read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_SET_RF_GAIN || r.status != 0 || r.len ? -1 : 0;
+}
+
 void radio_gain(int db) {
     db = db < RADIO_GAIN_MIN ? RADIO_GAIN_MIN : db > RADIO_GAIN_MAX ? RADIO_GAIN_MAX : db;
     if (R.gain_ok) __atomic_store_n(&R.gain_want, db, __ATOMIC_RELAXED);
@@ -527,8 +537,13 @@ static int stream(void) {
             q = next;
             continue;
         }
-        if (chunk(&q, NULL) < 0 || gain_set_gapless(want) < 0 || ask(&more) < 0) return -1;
-        R.epoch_wait = APPLIED;
+        if (chunk(&q, NULL) < 0) return -1;
+        int rf_ok = (R.first.a[3] & IQP_F_RF_GAIN) && gain_set_rf_fast(want) == 0;
+        if (!rf_ok) {
+            if (gain_set_gapless(want) < 0) return -1;
+            R.epoch_wait = APPLIED;
+        }
+        if (ask(&more) < 0) return -1;
         R.gain_now = want;
         if (again) __atomic_store_n(&g_again, 0, __ATOMIC_RELEASE);
         pthread_mutex_lock(&R.mu);
