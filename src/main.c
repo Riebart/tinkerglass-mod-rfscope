@@ -77,6 +77,7 @@ typedef struct {
     uint32_t  led_wait;
     int       fast_fallback;
     int       first_frame;
+    int       settled;
     sdr_fft_t fft;
     float     last_ant_dbm[4];
     uint32_t  frames_ok;
@@ -172,25 +173,9 @@ static void process_frame(capture_ctx_t *ctx, const radio_frame_t *f, int gain_d
                 if (sum_p[a] > sum_p[ant]) ant = a;
             }
         }
-        int32_t dc_i = 0, dc_q = 0;
         for (size_t i = 0; i < n_samp; i++) {
-            int ai = src[8 * i + 2 * ant];
-            int aq = src[8 * i + 2 * ant + 1];
-            dc_i += ai;
-            dc_q += aq;
-            iq_buf[2 * i]     = (int8_t)ai;
-            iq_buf[2 * i + 1] = (int8_t)aq;
-        }
-        /* Full-frame DC offset removal across all ~3966 samples before Welch FFT. */
-        int mean_i = (int)(dc_i / (int32_t)n_samp);
-        int mean_q = (int)(dc_q / (int32_t)n_samp);
-        if (mean_i != 0 || mean_q != 0) {
-            for (size_t i = 0; i < n_samp; i++) {
-                int vi = (int)iq_buf[2 * i] - mean_i;
-                int vq = (int)iq_buf[2 * i + 1] - mean_q;
-                iq_buf[2 * i]     = (int8_t)(vi < -128 ? -128 : vi > 127 ? 127 : vi);
-                iq_buf[2 * i + 1] = (int8_t)(vq < -128 ? -128 : vq > 127 ? 127 : vq);
-            }
+            iq_buf[2 * i]     = src[8 * i + 2 * ant];
+            iq_buf[2 * i + 1] = src[8 * i + 2 * ant + 1];
         }
         for (int a = 0; a < 4; a++) {
             double avg = sum_p[a] / (double)n_samp;
@@ -248,14 +233,16 @@ static int sparrow_capture_cb(void *vctx, int gain_db, float out_dbm[SDR_FFT_N],
             if (settled) break;
         }
         if (!settled) return -1;
-    } else {
-        /* Discard SDR_SETTLE_FRAMES initial frame(s) to absorb residual RFIC unmute transient. */
+        ctx->settled = 1;
+    } else if (!ctx->settled) {
+        /* Discard SDR_SETTLE_FRAMES initial frame(s) once per stream start. */
         for (int s = 0; s < SDR_SETTLE_FRAMES; s++) {
             radio_frame_t *f = sdr_radio_next(ctx);
             if (!f) { ctx->frames_tmo++; return -1; }
             ctx->last_gain_epoch = f->gain_epoch;
             radio_done();
         }
+        ctx->settled = 1;
     }
 
     /* Average SDR_AVG_FRAMES consecutive frames (18 Welch 1024-pt segments) in linear power. */
@@ -425,6 +412,8 @@ static void *rf_thread_fn(void *arg)
                         cap.led_wait = 0;
                         cap.fast_fallback = 0;
                         cap.first_frame = 1;
+                cap.settled = 0;
+                        cap.settled = 0;
                     }
                 }
                 ms_tune = (float)(now_us() - tt) * 1e-3f;
@@ -1000,6 +989,13 @@ static int sdr_worker(const volatile int *stop, void *ctx)
                 memcpy(ref_dbm, live_dbm, sizeof ref_dbm);
                 ui.ref_capture_req = 0;
             }
+            float tgt_min = bench.noise_floor_dbm - 6.0f;
+            float tgt_max = bench.noise_floor_dbm + 54.0f;
+            if (tgt_min < SDR_DB_MIN_DEF) tgt_min = SDR_DB_MIN_DEF;
+            if (tgt_max > SDR_DB_MAX_DEF) tgt_max = SDR_DB_MAX_DEF;
+            if (tgt_max - tgt_min < 45.0f) tgt_max = tgt_min + 45.0f;
+            wf.db_min += 0.15f * (tgt_min - wf.db_min);
+            wf.db_max += 0.15f * (tgt_max - wf.db_max);
             sdr_wf_push_row(&wf, live_dbm, SDR_DISP_BINS);
         }
 
